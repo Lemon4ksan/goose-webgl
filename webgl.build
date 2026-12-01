@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Lemon4ksan
+
+// goose-webgl package build sidecar: compiles only the C11 dynamic ANGLE/EGL
+// and deterministic software fallback bridge. ANGLE shared libraries
+// (`libEGL`/`libGLESv2`) are loaded dynamically at runtime with zero link-time
+// SDK or header dependencies.
+c_sources_windows = ["shim/angle_bridge.c"];
+c_sources_linux = ["shim/angle_bridge.c"];
+c_sources_macos = ["shim/angle_bridge.c"];
+c_libs_linux = ["dl"];
+c_flags_cc = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-mstackrealign"];
+c_flags_cc_windows = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-mstackrealign", "-Wl,--stack,4194304"];
+c_flags_msvc = ["/std:c11"];
+exclude = ["scratch", "vendor", "tools"];
