@@ -5,9 +5,24 @@
 // and deterministic software fallback bridge. ANGLE shared libraries
 // (`libEGL`/`libGLESv2`) are loaded dynamically at runtime with zero link-time
 // SDK or header dependencies.
-c_sources_windows = ["shim/angle_bridge.c"];
-c_sources_linux = ["shim/angle_bridge.c"];
-c_sources_macos = ["shim/angle_bridge.c"];
+c_sources_windows = [
+    "shim/angle_bridge.c",
+    "shim/bridge_pipeline_queries.c",
+    "shim/bridge_textures_fbo.c",
+    "shim/bridge_webgl2.c",
+];
+c_sources_linux = [
+    "shim/angle_bridge.c",
+    "shim/bridge_pipeline_queries.c",
+    "shim/bridge_textures_fbo.c",
+    "shim/bridge_webgl2.c",
+];
+c_sources_macos = [
+    "shim/angle_bridge.c",
+    "shim/bridge_pipeline_queries.c",
+    "shim/bridge_textures_fbo.c",
+    "shim/bridge_webgl2.c",
+];
 c_libs_linux = ["dl"];
 c_flags_cc = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-mstackrealign"];
 c_flags_cc_windows = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-mstackrealign", "-Wl,--stack,4194304"];

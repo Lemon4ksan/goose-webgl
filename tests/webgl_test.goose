@@ -12,7 +12,7 @@ import webgl from "..";
 import lit from "github.com/Lemon4ksan/goose-lit@v0.1.0";
 
 fn test_context_lifecycle_and_errors(t: lit::T&) {
-    t.run("Create, Resize, MakeCurrent, Destroy, and Reuse") { sub =>
+    t.run("Create, Resize, MakeCurrent, Destroy, and Reuse") { sub: lit::T& =>
         var ctx = webgl::WebGlContext { .. };
         let limits = webgl::WebGlLimits {
             max_vram_bytes:      4096,
@@ -89,7 +89,7 @@ fn test_context_lifecycle_and_errors(t: lit::T&) {
         webgl::webgl_destroy_context(ctx);
     };
 
-    t.run("Sticky GL Error Semantics") { sub =>
+    t.run("Sticky GL Error Semantics") { sub: lit::T& =>
         var ctx = webgl::WebGlContext { .. };
         sub.assert_true(
             webgl::webgl_create_context(ctx, 8, 8, webgl::WebGlBackend.SoftwareNull) ==
@@ -113,7 +113,7 @@ fn test_context_lifecycle_and_errors(t: lit::T&) {
 }
 
 fn test_buffers_vaos_and_stale_handles(t: lit::T&) {
-    t.run("Buffer Lifecycle, Bounds Checks, and Stale Handle Rejection") { sub =>
+    t.run("Buffer Lifecycle, Bounds Checks, and Stale Handle Rejection") { sub: lit::T& =>
         var ctx = webgl::WebGlContext { .. };
         sub.assert_true(
             webgl::webgl_create_context(ctx, 8, 8, webgl::WebGlBackend.SoftwareNull) ==
@@ -168,7 +168,7 @@ fn test_buffers_vaos_and_stale_handles(t: lit::T&) {
         webgl::webgl_destroy_context(ctx);
     };
 
-    t.run("VAO Lifecycle and Vertex Attrib Validation") { sub =>
+    t.run("VAO Lifecycle and Vertex Attrib Validation") { sub: lit::T& =>
         var ctx = webgl::WebGlContext { .. };
         sub.assert_true(
             webgl::webgl_create_context(ctx, 8, 8, webgl::WebGlBackend.SoftwareNull) ==
@@ -209,7 +209,7 @@ fn test_buffers_vaos_and_stale_handles(t: lit::T&) {
 }
 
 fn test_shaders_programs_and_draw_guards(t: lit::T&) {
-    t.run("Shader Compile, Program Link, Uniforms, and Draw Validation") { sub =>
+    t.run("Shader Compile, Program Link, Uniforms, and Draw Validation") { sub: lit::T& =>
         var ctx = webgl::WebGlContext { .. };
         let limits = webgl::WebGlLimits {
             max_shader_source_bytes: 512,
@@ -339,7 +339,7 @@ fn test_shaders_programs_and_draw_guards(t: lit::T&) {
 }
 
 fn test_textures_fbos_rbos_and_limits(t: lit::T&) {
-    t.run("Texture, FBO, and RBO Lifecycles + Stale Handle Rejection") { sub =>
+    t.run("Texture, FBO, and RBO Lifecycles + Stale Handle Rejection") { sub: lit::T& =>
         var ctx = webgl::WebGlContext { .. };
         sub.assert_true(
             webgl::webgl_create_context(ctx, 16, 16, webgl::WebGlBackend.SoftwareNull) ==
@@ -452,7 +452,7 @@ fn test_textures_fbos_rbos_and_limits(t: lit::T&) {
         webgl::webgl_destroy_context(ctx);
     };
 
-    t.run("Fail-Closed WebGlLimits Count and VRAM Ceilings") { sub =>
+    t.run("Fail-Closed WebGlLimits Count and VRAM Ceilings") { sub: lit::T& =>
         var ctx = webgl::WebGlContext { .. };
         let limits = webgl::WebGlLimits {
             max_buffers:    2,
@@ -516,7 +516,7 @@ fn test_textures_fbos_rbos_and_limits(t: lit::T&) {
 }
 
 fn test_clear_readback_and_angle_probe(t: lit::T&) {
-    t.run("Deterministic Software Clear, Scissor, and RGBA Readback") { sub =>
+    t.run("Deterministic Software Clear, Scissor, and RGBA Readback") { sub: lit::T& =>
         var ctx = webgl::WebGlContext { .. };
         sub.assert_true(
             webgl::webgl_create_context(ctx, 4, 4, webgl::WebGlBackend.SoftwareNull) ==
@@ -592,7 +592,7 @@ fn test_clear_readback_and_angle_probe(t: lit::T&) {
         webgl::webgl_destroy_context(ctx);
     };
 
-    t.run("ANGLE Dynamic Probe and Graceful AutoAngle Fallback") { sub =>
+    t.run("ANGLE Dynamic Probe and Graceful AutoAngle Fallback") { sub: lit::T& =>
         // Probe must never crash whether ANGLE is installed or not.
         let _ = webgl::webgl_probe_angle();
         let missing_probe = webgl::webgl_probe_angle("/nonexistent/goose_webgl_angle_dir");

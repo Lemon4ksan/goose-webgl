@@ -11,3 +11,6 @@ import std;
 import gl.constants;
 import gl.state;
 import gl.context;
+import gl.pipeline_queries;
+import gl.textures_fbo;
+import gl.webgl2;

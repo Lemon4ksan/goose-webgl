@@ -4,330 +4,16 @@
 // shim/angle_bridge.c - C11 dynamic ANGLE (EGL + OpenGL ES 3.0/2.0) bridge
 // with automatic deterministic software/null fallback for goose-webgl.
 
-#ifndef _WIN32
-#ifndef _GNU_SOURCE
-#define _GNU_SOURCE
-#endif
-#endif
-
-#include <stddef.h>
-#include <stdint.h>
-#include <stdlib.h>
-#include <string.h>
-
-#ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-#define WEBGL_APIENTRY __stdcall
-typedef HMODULE WebGlLibHandle;
-#else
-#include <dlfcn.h>
-#include <unistd.h>
-#ifdef __APPLE__
-#include <mach-o/dyld.h>
-#endif
-#define WEBGL_APIENTRY
-typedef void *WebGlLibHandle;
-#endif
-
-// ============================================================================
-// Goose <-> C ABI slice structs
-// ============================================================================
-
-typedef struct {
-    const uint8_t *data;
-    int64_t        len;
-} WebGlBytesRo;
-
-typedef struct {
-    uint8_t *data;
-    int64_t  len;
-} WebGlBytesRw;
-
-typedef struct {
-    const float *data;
-    int64_t      len;
-} WebGlFloatsRo;
-
-// ============================================================================
-// Pinned EGL 1.4/1.5 & GLES 2.0/3.0 types and constants (zero SDK headers)
-// ============================================================================
-
-typedef void         *WebGlEglDisplay;
-typedef void         *WebGlEglConfig;
-typedef void         *WebGlEglSurface;
-typedef void         *WebGlEglContext;
-typedef unsigned int  WebGlEglBool;
-typedef int32_t       WebGlEglInt;
-typedef unsigned int  WebGlEglEnum;
-typedef void         *WebGlEglNativeDisplay;
-
-typedef uint32_t      WebGlEnum;
-typedef uint32_t      WebGlBitfield;
-typedef uint32_t      WebGlUint;
-typedef int32_t       WebGlInt;
-typedef int32_t       WebGlSizei;
-typedef ptrdiff_t     WebGlSizeiptr;
-typedef ptrdiff_t     WebGlIntptr;
-typedef uint8_t       WebGlBoolean;
-typedef float         WebGlFloat;
-
-#define WEBGL_EGL_FALSE                 0u
-#define WEBGL_EGL_TRUE                  1u
-#define WEBGL_EGL_NO_DISPLAY            ((WebGlEglDisplay)0)
-#define WEBGL_EGL_NO_SURFACE            ((WebGlEglSurface)0)
-#define WEBGL_EGL_NO_CONTEXT            ((WebGlEglContext)0)
-#define WEBGL_EGL_DEFAULT_DISPLAY       ((WebGlEglNativeDisplay)0)
-
-#define WEBGL_EGL_NONE                  0x3038
-#define WEBGL_EGL_RED_SIZE              0x3024
-#define WEBGL_EGL_GREEN_SIZE            0x3023
-#define WEBGL_EGL_BLUE_SIZE             0x3022
-#define WEBGL_EGL_ALPHA_SIZE            0x3021
-#define WEBGL_EGL_DEPTH_SIZE            0x3025
-#define WEBGL_EGL_STENCIL_SIZE          0x3026
-#define WEBGL_EGL_SURFACE_TYPE          0x3033
-#define WEBGL_EGL_RENDERABLE_TYPE       0x3040
-#define WEBGL_EGL_PBUFFER_BIT           0x0001
-#define WEBGL_EGL_OPENGL_ES2_BIT        0x0004
-#define WEBGL_EGL_OPENGL_ES3_BIT        0x0040
-#define WEBGL_EGL_WIDTH                 0x3057
-#define WEBGL_EGL_HEIGHT                0x3056
-#define WEBGL_EGL_OPENGL_ES_API         0x30A0u
-#define WEBGL_EGL_CONTEXT_CLIENT_VERSION 0x3098
-
-#define WEBGL_GL_NO_ERROR                           0x0000u
-#define WEBGL_GL_COLOR_BUFFER_BIT                   0x4000u
-#define WEBGL_GL_SCISSOR_TEST                       0x0C11u
-#define WEBGL_GL_TEXTURE_2D                         0x0DE1u
-#define WEBGL_GL_UNSIGNED_BYTE                      0x1401u
-#define WEBGL_GL_RGBA                               0x1908u
-#define WEBGL_GL_NEAREST                            0x2600
-#define WEBGL_GL_TEXTURE_MAG_FILTER                 0x2800u
-#define WEBGL_GL_TEXTURE_MIN_FILTER                 0x2801u
-#define WEBGL_GL_TEXTURE_WRAP_S                     0x2802u
-#define WEBGL_GL_TEXTURE_WRAP_T                     0x2803u
-#define WEBGL_GL_CLAMP_TO_EDGE                      0x812F
-#define WEBGL_GL_COMPILE_STATUS                     0x8B81u
-#define WEBGL_GL_LINK_STATUS                        0x8B82u
-#define WEBGL_GL_INFO_LOG_LENGTH                    0x8B84u
-#define WEBGL_GL_FRAGMENT_SHADER                    0x8B30u
-#define WEBGL_GL_VERTEX_SHADER                      0x8B31u
-#define WEBGL_GL_FRAMEBUFFER                        0x8D40u
-#define WEBGL_GL_RENDERBUFFER                       0x8D41u
-#define WEBGL_GL_READ_FRAMEBUFFER                   0x8CA8u
-#define WEBGL_GL_DRAW_FRAMEBUFFER                   0x8CA9u
-#define WEBGL_GL_COLOR_ATTACHMENT0                  0x8CE0u
-#define WEBGL_GL_DEPTH_ATTACHMENT                   0x8D00u
-#define WEBGL_GL_DEPTH_COMPONENT16                  0x81A5u
-#define WEBGL_GL_FRAMEBUFFER_COMPLETE               0x8CD5u
-#define WEBGL_GL_FRAMEBUFFER_INCOMPLETE_MISSING     0x8CD7u
-
-enum {
-    WEBGL_REQ_AUTO_ANGLE    = 0,
-    WEBGL_REQ_SOFTWARE_NULL = 1
-};
-
-enum {
-    WEBGL_ACTIVE_NONE          = 0,
-    WEBGL_ACTIVE_ANGLE_GLES3   = 1,
-    WEBGL_ACTIVE_ANGLE_GLES2   = 2,
-    WEBGL_ACTIVE_SOFTWARE_NULL = 3
-};
-
-// ============================================================================
-// Dynamic EGL + GLES function tables
-// ============================================================================
-
-typedef struct {
-    WebGlEglDisplay (WEBGL_APIENTRY *eglGetDisplay)(WebGlEglNativeDisplay display_id);
-    WebGlEglBool    (WEBGL_APIENTRY *eglInitialize)(WebGlEglDisplay dpy, WebGlEglInt *major, WebGlEglInt *minor);
-    WebGlEglBool    (WEBGL_APIENTRY *eglTerminate)(WebGlEglDisplay dpy);
-    WebGlEglBool    (WEBGL_APIENTRY *eglChooseConfig)(WebGlEglDisplay dpy, const WebGlEglInt *attribs, WebGlEglConfig *configs, WebGlEglInt config_size, WebGlEglInt *num_config);
-    WebGlEglSurface (WEBGL_APIENTRY *eglCreatePbufferSurface)(WebGlEglDisplay dpy, WebGlEglConfig config, const WebGlEglInt *attribs);
-    WebGlEglBool    (WEBGL_APIENTRY *eglDestroySurface)(WebGlEglDisplay dpy, WebGlEglSurface surface);
-    WebGlEglBool    (WEBGL_APIENTRY *eglBindAPI)(WebGlEglEnum api);
-    WebGlEglContext (WEBGL_APIENTRY *eglCreateContext)(WebGlEglDisplay dpy, WebGlEglConfig config, WebGlEglContext share, const WebGlEglInt *attribs);
-    WebGlEglBool    (WEBGL_APIENTRY *eglDestroyContext)(WebGlEglDisplay dpy, WebGlEglContext ctx);
-    WebGlEglBool    (WEBGL_APIENTRY *eglMakeCurrent)(WebGlEglDisplay dpy, WebGlEglSurface draw, WebGlEglSurface read, WebGlEglContext ctx);
-    void           *(WEBGL_APIENTRY *eglGetProcAddress)(const char *procname);
-} WebGlEglApi;
-
-typedef struct {
-    WebGlEnum (WEBGL_APIENTRY *glGetError)(void);
-    void      (WEBGL_APIENTRY *glViewport)(WebGlInt x, WebGlInt y, WebGlSizei w, WebGlSizei h);
-    void      (WEBGL_APIENTRY *glScissor)(WebGlInt x, WebGlInt y, WebGlSizei w, WebGlSizei h);
-    void      (WEBGL_APIENTRY *glClearColor)(WebGlFloat r, WebGlFloat g, WebGlFloat b, WebGlFloat a);
-    void      (WEBGL_APIENTRY *glClearDepthf)(WebGlFloat d);
-    void      (WEBGL_APIENTRY *glClearStencil)(WebGlInt s);
-    void      (WEBGL_APIENTRY *glClear)(WebGlBitfield mask);
-    void      (WEBGL_APIENTRY *glEnable)(WebGlEnum cap);
-    void      (WEBGL_APIENTRY *glDisable)(WebGlEnum cap);
-    void      (WEBGL_APIENTRY *glBlendFunc)(WebGlEnum sfactor, WebGlEnum dfactor);
-    void      (WEBGL_APIENTRY *glDepthFunc)(WebGlEnum func);
-    void      (WEBGL_APIENTRY *glCullFace)(WebGlEnum mode);
-    void      (WEBGL_APIENTRY *glFrontFace)(WebGlEnum mode);
-
-    void      (WEBGL_APIENTRY *glGenBuffers)(WebGlSizei n, WebGlUint *buffers);
-    void      (WEBGL_APIENTRY *glDeleteBuffers)(WebGlSizei n, const WebGlUint *buffers);
-    void      (WEBGL_APIENTRY *glBindBuffer)(WebGlEnum target, WebGlUint buffer);
-    void      (WEBGL_APIENTRY *glBufferData)(WebGlEnum target, WebGlSizeiptr size, const void *data, WebGlEnum usage);
-    void      (WEBGL_APIENTRY *glBufferSubData)(WebGlEnum target, WebGlIntptr offset, WebGlSizeiptr size, const void *data);
-
-    WebGlUint (WEBGL_APIENTRY *glCreateShader)(WebGlEnum type);
-    void      (WEBGL_APIENTRY *glDeleteShader)(WebGlUint shader);
-    void      (WEBGL_APIENTRY *glShaderSource)(WebGlUint shader, WebGlSizei count, const char *const *string, const WebGlInt *length);
-    void      (WEBGL_APIENTRY *glCompileShader)(WebGlUint shader);
-    void      (WEBGL_APIENTRY *glGetShaderiv)(WebGlUint shader, WebGlEnum pname, WebGlInt *params);
-    void      (WEBGL_APIENTRY *glGetShaderInfoLog)(WebGlUint shader, WebGlSizei bufsize, WebGlSizei *length, char *infolog);
-
-    WebGlUint (WEBGL_APIENTRY *glCreateProgram)(void);
-    void      (WEBGL_APIENTRY *glDeleteProgram)(WebGlUint program);
-    void      (WEBGL_APIENTRY *glAttachShader)(WebGlUint program, WebGlUint shader);
-    void      (WEBGL_APIENTRY *glLinkProgram)(WebGlUint program);
-    void      (WEBGL_APIENTRY *glUseProgram)(WebGlUint program);
-    void      (WEBGL_APIENTRY *glGetProgramiv)(WebGlUint program, WebGlEnum pname, WebGlInt *params);
-    void      (WEBGL_APIENTRY *glGetProgramInfoLog)(WebGlUint program, WebGlSizei bufsize, WebGlSizei *length, char *infolog);
-    WebGlInt  (WEBGL_APIENTRY *glGetAttribLocation)(WebGlUint program, const char *name);
-    WebGlInt  (WEBGL_APIENTRY *glGetUniformLocation)(WebGlUint program, const char *name);
-
-    void      (WEBGL_APIENTRY *glUniform1i)(WebGlInt loc, WebGlInt v0);
-    void      (WEBGL_APIENTRY *glUniform1f)(WebGlInt loc, WebGlFloat v0);
-    void      (WEBGL_APIENTRY *glUniform2f)(WebGlInt loc, WebGlFloat v0, WebGlFloat v1);
-    void      (WEBGL_APIENTRY *glUniform3f)(WebGlInt loc, WebGlFloat v0, WebGlFloat v1, WebGlFloat v2);
-    void      (WEBGL_APIENTRY *glUniform4f)(WebGlInt loc, WebGlFloat v0, WebGlFloat v1, WebGlFloat v2, WebGlFloat v3);
-    void      (WEBGL_APIENTRY *glUniformMatrix4fv)(WebGlInt loc, WebGlSizei count, WebGlBoolean transpose, const WebGlFloat *value);
-
-    void      (WEBGL_APIENTRY *glGenTextures)(WebGlSizei n, WebGlUint *textures);
-    void      (WEBGL_APIENTRY *glDeleteTextures)(WebGlSizei n, const WebGlUint *textures);
-    void      (WEBGL_APIENTRY *glActiveTexture)(WebGlEnum texture);
-    void      (WEBGL_APIENTRY *glBindTexture)(WebGlEnum target, WebGlUint texture);
-    void      (WEBGL_APIENTRY *glTexImage2D)(WebGlEnum target, WebGlInt level, WebGlInt internalformat, WebGlSizei w, WebGlSizei h, WebGlInt border, WebGlEnum format, WebGlEnum type, const void *pixels);
-    void      (WEBGL_APIENTRY *glTexSubImage2D)(WebGlEnum target, WebGlInt level, WebGlInt xoff, WebGlInt yoff, WebGlSizei w, WebGlSizei h, WebGlEnum format, WebGlEnum type, const void *pixels);
-    void      (WEBGL_APIENTRY *glTexParameteri)(WebGlEnum target, WebGlEnum pname, WebGlInt param);
-    void      (WEBGL_APIENTRY *glGenerateMipmap)(WebGlEnum target);
-
-    void      (WEBGL_APIENTRY *glEnableVertexAttribArray)(WebGlUint index);
-    void      (WEBGL_APIENTRY *glDisableVertexAttribArray)(WebGlUint index);
-    void      (WEBGL_APIENTRY *glVertexAttribPointer)(WebGlUint index, WebGlInt size, WebGlEnum type, WebGlBoolean normalized, WebGlSizei stride, const void *pointer);
-
-    void      (WEBGL_APIENTRY *glGenFramebuffers)(WebGlSizei n, WebGlUint *fbos);
-    void      (WEBGL_APIENTRY *glDeleteFramebuffers)(WebGlSizei n, const WebGlUint *fbos);
-    void      (WEBGL_APIENTRY *glBindFramebuffer)(WebGlEnum target, WebGlUint fbo);
-    void      (WEBGL_APIENTRY *glFramebufferTexture2D)(WebGlEnum target, WebGlEnum attachment, WebGlEnum textarget, WebGlUint tex, WebGlInt level);
-    void      (WEBGL_APIENTRY *glFramebufferRenderbuffer)(WebGlEnum target, WebGlEnum attachment, WebGlEnum rbotarget, WebGlUint rbo);
-    WebGlEnum (WEBGL_APIENTRY *glCheckFramebufferStatus)(WebGlEnum target);
-
-    void      (WEBGL_APIENTRY *glGenRenderbuffers)(WebGlSizei n, WebGlUint *rbos);
-    void      (WEBGL_APIENTRY *glDeleteRenderbuffers)(WebGlSizei n, const WebGlUint *rbos);
-    void      (WEBGL_APIENTRY *glBindRenderbuffer)(WebGlEnum target, WebGlUint rbo);
-    void      (WEBGL_APIENTRY *glRenderbufferStorage)(WebGlEnum target, WebGlEnum internalformat, WebGlSizei w, WebGlSizei h);
-
-    void      (WEBGL_APIENTRY *glDrawArrays)(WebGlEnum mode, WebGlInt first, WebGlSizei count);
-    void      (WEBGL_APIENTRY *glDrawElements)(WebGlEnum mode, WebGlSizei count, WebGlEnum type, const void *indices);
-    void      (WEBGL_APIENTRY *glReadPixels)(WebGlInt x, WebGlInt y, WebGlSizei w, WebGlSizei h, WebGlEnum format, WebGlEnum type, void *pixels);
-    void      (WEBGL_APIENTRY *glFinish)(void);
-
-    // Optional GLES 3.0 entry points
-    void      (WEBGL_APIENTRY *glGenVertexArrays)(WebGlSizei n, WebGlUint *arrays);
-    void      (WEBGL_APIENTRY *glDeleteVertexArrays)(WebGlSizei n, const WebGlUint *arrays);
-    void      (WEBGL_APIENTRY *glBindVertexArray)(WebGlUint array);
-    void      (WEBGL_APIENTRY *glDrawArraysInstanced)(WebGlEnum mode, WebGlInt first, WebGlSizei count, WebGlSizei instancecount);
-    void      (WEBGL_APIENTRY *glDrawElementsInstanced)(WebGlEnum mode, WebGlSizei count, WebGlEnum type, const void *indices, WebGlSizei instancecount);
-    void      (WEBGL_APIENTRY *glGenSamplers)(WebGlSizei n, WebGlUint *samplers);
-    void      (WEBGL_APIENTRY *glDeleteSamplers)(WebGlSizei n, const WebGlUint *samplers);
-    void      (WEBGL_APIENTRY *glBindSampler)(WebGlUint unit, WebGlUint sampler);
-} WebGlGlesApi;
-
-// ============================================================================
-// Context pool & deterministic software backend state
-// ============================================================================
-
-#define WEBGL_MAX_CONTEXTS        16u
-#define WEBGL_MAX_PATH_BYTES      4096u
-#define WEBGL_MAX_NAME_BYTES      1024u
-#define WEBGL_MAX_SW_SHADERS      64u
-#define WEBGL_MAX_SW_PROGRAMS     32u
-#define WEBGL_MAX_SW_FBOS         32u
-#define WEBGL_MAX_SW_SRC_BYTES    (64u * 1024u)
-#define WEBGL_MAX_FB_BYTES        (256u * 1024u * 1024u)
-
-typedef struct {
-    int       active;
-    uint32_t  id;
-    uint32_t  shader_type;
-    char     *source;
-    size_t    source_len;
-    int       compiled;
-    int       compile_ok;
-    char      info_log[128];
-} SwShader;
-
-typedef struct {
-    int       active;
-    uint32_t  id;
-    uint32_t  vs_id;
-    uint32_t  fs_id;
-    int       linked;
-    int       link_ok;
-    char      info_log[128];
-} SwProgram;
-
-typedef struct {
-    int       active;
-    uint32_t  id;
-    uint32_t  color_tex;
-    uint32_t  depth_rbo;
-} SwFbo;
-
-typedef struct {
-    int             active;
-    uint32_t        generation;
-    int32_t         backend_kind;
-    uint32_t        width;
-    uint32_t        height;
-
-    // ANGLE/EGL state
-    WebGlLibHandle  egl_lib;
-    WebGlLibHandle  gles_lib;
-    WebGlEglApi     egl;
-    WebGlGlesApi    gl;
-    WebGlEglDisplay egl_dpy;
-    WebGlEglSurface egl_surf;
-    WebGlEglContext egl_ctx;
-    WebGlUint       default_fbo;
-    WebGlUint       default_color_tex;
-    WebGlUint       default_depth_rbo;
-
-    // Deterministic software fallback state
-    uint8_t        *sw_rgba;
-    size_t          sw_rgba_bytes;
-    float           clear_r;
-    float           clear_g;
-    float           clear_b;
-    float           clear_a;
-    int             scissor_enabled;
-    int32_t         scissor_x;
-    int32_t         scissor_y;
-    int32_t         scissor_w;
-    int32_t         scissor_h;
-    uint32_t        next_sw_id;
-    uint32_t        bound_draw_fbo;
-    SwShader        sw_shaders[WEBGL_MAX_SW_SHADERS];
-    SwProgram       sw_programs[WEBGL_MAX_SW_PROGRAMS];
-    SwFbo           sw_fbos[WEBGL_MAX_SW_FBOS];
-} BridgeCtx;
+#include "angle_bridge_internal.h"
 
 static BridgeCtx g_ctxs[WEBGL_MAX_CONTEXTS];
 static uint32_t  g_ctx_gen[WEBGL_MAX_CONTEXTS];
 
 // ============================================================================
-// Strict slice bounds, string, path, and dynamic-library helpers
+// Internal slice validation, string, path, and dynamic-library helpers
 // ============================================================================
 
-static int bytes_ro_valid(WebGlBytesRo s) {
+int webgl_internal_bytes_ro_valid(WebGlBytesRo s) {
     if (s.len < 0) {
         return 0;
     }
@@ -337,7 +23,7 @@ static int bytes_ro_valid(WebGlBytesRo s) {
     return 1;
 }
 
-static int bytes_rw_valid(WebGlBytesRw s) {
+int webgl_internal_bytes_rw_valid(WebGlBytesRw s) {
     if (s.len < 0) {
         return 0;
     }
@@ -347,7 +33,7 @@ static int bytes_rw_valid(WebGlBytesRw s) {
     return 1;
 }
 
-static int floats_ro_valid(WebGlFloatsRo s) {
+int webgl_internal_floats_ro_valid(WebGlFloatsRo s) {
     if (s.len < 0) {
         return 0;
     }
@@ -357,8 +43,68 @@ static int floats_ro_valid(WebGlFloatsRo s) {
     return 1;
 }
 
-static int copy_cstr_bounded(WebGlBytesRo src, char *dst, size_t cap) {
-    if (!bytes_ro_valid(src) || cap == 0) {
+int webgl_internal_floats_rw_valid(WebGlFloatsRw s) {
+    if (s.len < 0) {
+        return 0;
+    }
+    if (s.len > 0 && s.data == NULL) {
+        return 0;
+    }
+    return 1;
+}
+
+int webgl_internal_ints_ro_valid(WebGlIntsRo s) {
+    if (s.len < 0) {
+        return 0;
+    }
+    if (s.len > 0 && s.data == NULL) {
+        return 0;
+    }
+    return 1;
+}
+
+int webgl_internal_ints_rw_valid(WebGlIntsRw s) {
+    if (s.len < 0) {
+        return 0;
+    }
+    if (s.len > 0 && s.data == NULL) {
+        return 0;
+    }
+    return 1;
+}
+
+int webgl_internal_uints_ro_valid(WebGlUintsRo s) {
+    if (s.len < 0) {
+        return 0;
+    }
+    if (s.len > 0 && s.data == NULL) {
+        return 0;
+    }
+    return 1;
+}
+
+int webgl_internal_uints_rw_valid(WebGlUintsRw s) {
+    if (s.len < 0) {
+        return 0;
+    }
+    if (s.len > 0 && s.data == NULL) {
+        return 0;
+    }
+    return 1;
+}
+
+int webgl_internal_i64s_rw_valid(WebGlI64sRw s) {
+    if (s.len < 0) {
+        return 0;
+    }
+    if (s.len > 0 && s.data == NULL) {
+        return 0;
+    }
+    return 1;
+}
+
+int webgl_internal_copy_cstr_bounded(WebGlBytesRo src, char *dst, size_t cap) {
+    if (!webgl_internal_bytes_ro_valid(src) || cap == 0) {
         return 0;
     }
     if ((size_t)src.len >= cap) {
@@ -373,6 +119,87 @@ static int copy_cstr_bounded(WebGlBytesRo src, char *dst, size_t cap) {
     }
     dst[n] = '\0';
     return 1;
+}
+
+int webgl_internal_copy_str_to_slice(const char *msg, WebGlBytesRw dst) {
+    if (!msg || !webgl_internal_bytes_rw_valid(dst)) {
+        return 0;
+    }
+    size_t n = strlen(msg);
+    if ((int64_t)n > dst.len) {
+        n = (size_t)dst.len;
+    }
+    if (n > 0) {
+        memcpy(dst.data, msg, n);
+    }
+    return (int32_t)n;
+}
+
+int webgl_internal_calc_rgba_bytes(uint32_t w, uint32_t h, size_t *out_bytes) {
+    if (w == 0 || h == 0) {
+        return 0;
+    }
+    uint64_t pixels = (uint64_t)w * (uint64_t)h;
+    if (pixels > (uint64_t)WEBGL_MAX_FB_BYTES / 4u) {
+        return 0;
+    }
+    uint64_t bytes = pixels * 4u;
+    if (bytes > (uint64_t)(SIZE_MAX)) {
+        return 0;
+    }
+    *out_bytes = (size_t)bytes;
+    return 1;
+}
+
+uint8_t webgl_internal_float_to_u8(float v) {
+    if (v <= 0.0f || !(v == v)) {
+        return 0u;
+    }
+    if (v >= 1.0f) {
+        return 255u;
+    }
+    return (uint8_t)(v * 255.0f + 0.5f);
+}
+
+size_t webgl_internal_tex_bpp(uint32_t format, uint32_t pixel_type) {
+    if (pixel_type == WEBGL_GL_UNSIGNED_SHORT_4_4_4_4 ||
+        pixel_type == WEBGL_GL_UNSIGNED_SHORT_5_5_5_1 ||
+        pixel_type == WEBGL_GL_UNSIGNED_SHORT_5_6_5) {
+        return 2u;
+    }
+    if (pixel_type == WEBGL_GL_UNSIGNED_INT_2_10_10_10_REV ||
+        pixel_type == WEBGL_GL_UNSIGNED_INT_24_8 ||
+        pixel_type == WEBGL_GL_UNSIGNED_INT_10F_11F_11F_REV ||
+        pixel_type == WEBGL_GL_UNSIGNED_INT_5_9_9_9_REV) {
+        return 4u;
+    }
+    if (pixel_type == WEBGL_GL_FLOAT_32_UNSIGNED_INT_24_8_REV) {
+        return 8u;
+    }
+    size_t comps = 0u;
+    if (format == WEBGL_GL_ALPHA || format == WEBGL_GL_LUMINANCE ||
+        format == WEBGL_GL_RED || format == WEBGL_GL_RED_INTEGER ||
+        format == WEBGL_GL_DEPTH_COMPONENT) {
+        comps = 1u;
+    } else if (format == WEBGL_GL_LUMINANCE_ALPHA || format == WEBGL_GL_RG ||
+               format == WEBGL_GL_RG_INTEGER || format == WEBGL_GL_DEPTH_STENCIL) {
+        comps = 2u;
+    } else if (format == WEBGL_GL_RGB || format == WEBGL_GL_RGB_INTEGER) {
+        comps = 3u;
+    } else if (format == WEBGL_GL_RGBA || format == WEBGL_GL_RGBA_INTEGER) {
+        comps = 4u;
+    }
+    size_t bpc = 0u;
+    if (pixel_type == WEBGL_GL_UNSIGNED_BYTE || pixel_type == WEBGL_GL_BYTE) {
+        bpc = 1u;
+    } else if (pixel_type == WEBGL_GL_UNSIGNED_SHORT || pixel_type == WEBGL_GL_SHORT ||
+               pixel_type == WEBGL_GL_HALF_FLOAT || pixel_type == WEBGL_GL_HALF_FLOAT_OES) {
+        bpc = 2u;
+    } else if (pixel_type == WEBGL_GL_UNSIGNED_INT || pixel_type == WEBGL_GL_INT ||
+               pixel_type == WEBGL_GL_FLOAT) {
+        bpc = 4u;
+    }
+    return comps * bpc;
 }
 
 static int join_path2(char *dst, size_t cap, const char *a, const char *b) {
@@ -495,6 +322,7 @@ static WebGlLibHandle open_angle_lib(const char *lib_dir, const char *const *nam
                 }
             }
         }
+        return NULL;
     }
     char exe_dir[WEBGL_MAX_PATH_BYTES];
     if (get_exe_dir(exe_dir, sizeof(exe_dir))) {
@@ -572,79 +400,263 @@ static int load_gles_symbols(const WebGlEglApi *egl, WebGlLibHandle gles_lib, We
         }                                                               \
     } while (0)
 
+    // Required GLES 2.0 (WebGL 1.0) symbols
     LOAD_GL_REQ(glGetError);
+    LOAD_GL_REQ(glFlush);
+    LOAD_GL_REQ(glFinish);
+    LOAD_GL_REQ(glHint);
+    LOAD_GL_REQ(glGetString);
+    LOAD_GL_REQ(glGetBooleanv);
+    LOAD_GL_REQ(glGetIntegerv);
+    LOAD_GL_REQ(glGetFloatv);
+    LOAD_GL_REQ(glIsEnabled);
+
     LOAD_GL_REQ(glViewport);
     LOAD_GL_REQ(glScissor);
+    LOAD_GL_REQ(glDepthRangef);
+    LOAD_GL_REQ(glLineWidth);
+    LOAD_GL_REQ(glPolygonOffset);
+    LOAD_GL_REQ(glSampleCoverage);
     LOAD_GL_REQ(glClearColor);
     LOAD_GL_REQ(glClearDepthf);
     LOAD_GL_REQ(glClearStencil);
     LOAD_GL_REQ(glClear);
+    LOAD_GL_REQ(glColorMask);
+    LOAD_GL_REQ(glDepthMask);
+    LOAD_GL_REQ(glStencilMask);
+    LOAD_GL_REQ(glStencilMaskSeparate);
     LOAD_GL_REQ(glEnable);
     LOAD_GL_REQ(glDisable);
+    LOAD_GL_REQ(glBlendColor);
+    LOAD_GL_REQ(glBlendEquation);
+    LOAD_GL_REQ(glBlendEquationSeparate);
     LOAD_GL_REQ(glBlendFunc);
+    LOAD_GL_REQ(glBlendFuncSeparate);
     LOAD_GL_REQ(glDepthFunc);
     LOAD_GL_REQ(glCullFace);
     LOAD_GL_REQ(glFrontFace);
+    LOAD_GL_REQ(glStencilFunc);
+    LOAD_GL_REQ(glStencilFuncSeparate);
+    LOAD_GL_REQ(glStencilOp);
+    LOAD_GL_REQ(glStencilOpSeparate);
+    LOAD_GL_REQ(glPixelStorei);
+
     LOAD_GL_REQ(glGenBuffers);
     LOAD_GL_REQ(glDeleteBuffers);
     LOAD_GL_REQ(glBindBuffer);
     LOAD_GL_REQ(glBufferData);
     LOAD_GL_REQ(glBufferSubData);
+    LOAD_GL_REQ(glGetBufferParameteriv);
+    LOAD_GL_REQ(glIsBuffer);
+
     LOAD_GL_REQ(glCreateShader);
     LOAD_GL_REQ(glDeleteShader);
     LOAD_GL_REQ(glShaderSource);
     LOAD_GL_REQ(glCompileShader);
     LOAD_GL_REQ(glGetShaderiv);
     LOAD_GL_REQ(glGetShaderInfoLog);
+    LOAD_GL_REQ(glGetShaderSource);
+    LOAD_GL_REQ(glGetShaderPrecisionFormat);
+    LOAD_GL_REQ(glIsShader);
+
     LOAD_GL_REQ(glCreateProgram);
     LOAD_GL_REQ(glDeleteProgram);
     LOAD_GL_REQ(glAttachShader);
+    LOAD_GL_REQ(glDetachShader);
     LOAD_GL_REQ(glLinkProgram);
+    LOAD_GL_REQ(glValidateProgram);
     LOAD_GL_REQ(glUseProgram);
     LOAD_GL_REQ(glGetProgramiv);
     LOAD_GL_REQ(glGetProgramInfoLog);
+    LOAD_GL_REQ(glGetAttachedShaders);
+    LOAD_GL_REQ(glIsProgram);
+    LOAD_GL_REQ(glBindAttribLocation);
+    LOAD_GL_REQ(glGetActiveAttrib);
     LOAD_GL_REQ(glGetAttribLocation);
+    LOAD_GL_REQ(glGetActiveUniform);
     LOAD_GL_REQ(glGetUniformLocation);
-    LOAD_GL_REQ(glUniform1i);
+    LOAD_GL_REQ(glGetUniformfv);
+    LOAD_GL_REQ(glGetUniformiv);
+
     LOAD_GL_REQ(glUniform1f);
     LOAD_GL_REQ(glUniform2f);
     LOAD_GL_REQ(glUniform3f);
     LOAD_GL_REQ(glUniform4f);
+    LOAD_GL_REQ(glUniform1i);
+    LOAD_GL_REQ(glUniform2i);
+    LOAD_GL_REQ(glUniform3i);
+    LOAD_GL_REQ(glUniform4i);
+    LOAD_GL_REQ(glUniform1fv);
+    LOAD_GL_REQ(glUniform2fv);
+    LOAD_GL_REQ(glUniform3fv);
+    LOAD_GL_REQ(glUniform4fv);
+    LOAD_GL_REQ(glUniform1iv);
+    LOAD_GL_REQ(glUniform2iv);
+    LOAD_GL_REQ(glUniform3iv);
+    LOAD_GL_REQ(glUniform4iv);
+    LOAD_GL_REQ(glUniformMatrix2fv);
+    LOAD_GL_REQ(glUniformMatrix3fv);
     LOAD_GL_REQ(glUniformMatrix4fv);
+
     LOAD_GL_REQ(glGenTextures);
     LOAD_GL_REQ(glDeleteTextures);
     LOAD_GL_REQ(glActiveTexture);
     LOAD_GL_REQ(glBindTexture);
+    LOAD_GL_REQ(glIsTexture);
     LOAD_GL_REQ(glTexImage2D);
     LOAD_GL_REQ(glTexSubImage2D);
+    LOAD_GL_REQ(glCopyTexImage2D);
+    LOAD_GL_REQ(glCopyTexSubImage2D);
+    LOAD_GL_REQ(glCompressedTexImage2D);
+    LOAD_GL_REQ(glCompressedTexSubImage2D);
     LOAD_GL_REQ(glTexParameteri);
+    LOAD_GL_REQ(glTexParameterf);
+    LOAD_GL_REQ(glGetTexParameteriv);
+    LOAD_GL_REQ(glGetTexParameterfv);
     LOAD_GL_REQ(glGenerateMipmap);
+
     LOAD_GL_REQ(glEnableVertexAttribArray);
     LOAD_GL_REQ(glDisableVertexAttribArray);
     LOAD_GL_REQ(glVertexAttribPointer);
+    LOAD_GL_REQ(glVertexAttrib1f);
+    LOAD_GL_REQ(glVertexAttrib2f);
+    LOAD_GL_REQ(glVertexAttrib3f);
+    LOAD_GL_REQ(glVertexAttrib4f);
+    LOAD_GL_REQ(glVertexAttrib1fv);
+    LOAD_GL_REQ(glVertexAttrib2fv);
+    LOAD_GL_REQ(glVertexAttrib3fv);
+    LOAD_GL_REQ(glVertexAttrib4fv);
+    LOAD_GL_REQ(glGetVertexAttribfv);
+    LOAD_GL_REQ(glGetVertexAttribiv);
+    LOAD_GL_REQ(glGetVertexAttribPointerv);
+
     LOAD_GL_REQ(glGenFramebuffers);
     LOAD_GL_REQ(glDeleteFramebuffers);
     LOAD_GL_REQ(glBindFramebuffer);
+    LOAD_GL_REQ(glIsFramebuffer);
     LOAD_GL_REQ(glFramebufferTexture2D);
     LOAD_GL_REQ(glFramebufferRenderbuffer);
     LOAD_GL_REQ(glCheckFramebufferStatus);
+    LOAD_GL_REQ(glGetFramebufferAttachmentParameteriv);
+
     LOAD_GL_REQ(glGenRenderbuffers);
     LOAD_GL_REQ(glDeleteRenderbuffers);
     LOAD_GL_REQ(glBindRenderbuffer);
+    LOAD_GL_REQ(glIsRenderbuffer);
     LOAD_GL_REQ(glRenderbufferStorage);
+    LOAD_GL_REQ(glGetRenderbufferParameteriv);
+
     LOAD_GL_REQ(glDrawArrays);
     LOAD_GL_REQ(glDrawElements);
     LOAD_GL_REQ(glReadPixels);
-    LOAD_GL_REQ(glFinish);
+
+    // Optional GLES 3.0 (WebGL 2.0) symbols
+    LOAD_GL_OPT(glGetStringi);
+    LOAD_GL_OPT(glGetInteger64v);
+    LOAD_GL_OPT(glGetIntegeri_v);
+    LOAD_GL_OPT(glGetInteger64i_v);
+    LOAD_GL_OPT(glGetInternalformativ);
+
+    LOAD_GL_OPT(glBindBufferBase);
+    LOAD_GL_OPT(glBindBufferRange);
+    LOAD_GL_OPT(glCopyBufferSubData);
+    LOAD_GL_OPT(glMapBufferRange);
+    LOAD_GL_OPT(glUnmapBuffer);
 
     LOAD_GL_OPT(glGenVertexArrays);
     LOAD_GL_OPT(glDeleteVertexArrays);
     LOAD_GL_OPT(glBindVertexArray);
+    LOAD_GL_OPT(glIsVertexArray);
+    LOAD_GL_OPT(glVertexAttribIPointer);
+    LOAD_GL_OPT(glVertexAttribDivisor);
+    LOAD_GL_OPT(glVertexAttribI4i);
+    LOAD_GL_OPT(glVertexAttribI4ui);
+    LOAD_GL_OPT(glVertexAttribI4iv);
+    LOAD_GL_OPT(glVertexAttribI4uiv);
+    LOAD_GL_OPT(glGetVertexAttribIiv);
+    LOAD_GL_OPT(glGetVertexAttribIuiv);
+
     LOAD_GL_OPT(glDrawArraysInstanced);
     LOAD_GL_OPT(glDrawElementsInstanced);
+    LOAD_GL_OPT(glDrawRangeElements);
+
+    LOAD_GL_OPT(glUniform1ui);
+    LOAD_GL_OPT(glUniform2ui);
+    LOAD_GL_OPT(glUniform3ui);
+    LOAD_GL_OPT(glUniform4ui);
+    LOAD_GL_OPT(glUniform1uiv);
+    LOAD_GL_OPT(glUniform2uiv);
+    LOAD_GL_OPT(glUniform3uiv);
+    LOAD_GL_OPT(glUniform4uiv);
+    LOAD_GL_OPT(glUniformMatrix2x3fv);
+    LOAD_GL_OPT(glUniformMatrix3x2fv);
+    LOAD_GL_OPT(glUniformMatrix2x4fv);
+    LOAD_GL_OPT(glUniformMatrix4x2fv);
+    LOAD_GL_OPT(glUniformMatrix3x4fv);
+    LOAD_GL_OPT(glUniformMatrix4x3fv);
+    LOAD_GL_OPT(glGetUniformuiv);
+    LOAD_GL_OPT(glGetUniformIndices);
+    LOAD_GL_OPT(glGetActiveUniformsiv);
+    LOAD_GL_OPT(glGetUniformBlockIndex);
+    LOAD_GL_OPT(glGetActiveUniformBlockiv);
+    LOAD_GL_OPT(glGetActiveUniformBlockName);
+    LOAD_GL_OPT(glUniformBlockBinding);
+    LOAD_GL_OPT(glGetFragDataLocation);
+
+    LOAD_GL_OPT(glTexStorage2D);
+    LOAD_GL_OPT(glTexStorage3D);
+    LOAD_GL_OPT(glTexImage3D);
+    LOAD_GL_OPT(glTexSubImage3D);
+    LOAD_GL_OPT(glCopyTexSubImage3D);
+    LOAD_GL_OPT(glCompressedTexImage3D);
+    LOAD_GL_OPT(glCompressedTexSubImage3D);
+
     LOAD_GL_OPT(glGenSamplers);
     LOAD_GL_OPT(glDeleteSamplers);
     LOAD_GL_OPT(glBindSampler);
+    LOAD_GL_OPT(glIsSampler);
+    LOAD_GL_OPT(glSamplerParameteri);
+    LOAD_GL_OPT(glSamplerParameterf);
+    LOAD_GL_OPT(glGetSamplerParameteriv);
+    LOAD_GL_OPT(glGetSamplerParameterfv);
+
+    LOAD_GL_OPT(glRenderbufferStorageMultisample);
+    LOAD_GL_OPT(glFramebufferTextureLayer);
+    LOAD_GL_OPT(glBlitFramebuffer);
+    LOAD_GL_OPT(glDrawBuffers);
+    LOAD_GL_OPT(glReadBuffer);
+    LOAD_GL_OPT(glClearBufferfv);
+    LOAD_GL_OPT(glClearBufferiv);
+    LOAD_GL_OPT(glClearBufferuiv);
+    LOAD_GL_OPT(glClearBufferfi);
+    LOAD_GL_OPT(glInvalidateFramebuffer);
+    LOAD_GL_OPT(glInvalidateSubFramebuffer);
+
+    LOAD_GL_OPT(glGenQueries);
+    LOAD_GL_OPT(glDeleteQueries);
+    LOAD_GL_OPT(glIsQuery);
+    LOAD_GL_OPT(glBeginQuery);
+    LOAD_GL_OPT(glEndQuery);
+    LOAD_GL_OPT(glGetQueryiv);
+    LOAD_GL_OPT(glGetQueryObjectuiv);
+
+    LOAD_GL_OPT(glFenceSync);
+    LOAD_GL_OPT(glIsSync);
+    LOAD_GL_OPT(glDeleteSync);
+    LOAD_GL_OPT(glClientWaitSync);
+    LOAD_GL_OPT(glWaitSync);
+    LOAD_GL_OPT(glGetSynciv);
+
+    LOAD_GL_OPT(glGenTransformFeedbacks);
+    LOAD_GL_OPT(glDeleteTransformFeedbacks);
+    LOAD_GL_OPT(glBindTransformFeedback);
+    LOAD_GL_OPT(glIsTransformFeedback);
+    LOAD_GL_OPT(glBeginTransformFeedback);
+    LOAD_GL_OPT(glEndTransformFeedback);
+    LOAD_GL_OPT(glPauseTransformFeedback);
+    LOAD_GL_OPT(glResumeTransformFeedback);
+    LOAD_GL_OPT(glTransformFeedbackVaryings);
+    LOAD_GL_OPT(glGetTransformFeedbackVarying);
 #undef LOAD_GL_REQ
 #undef LOAD_GL_OPT
     return 1;
@@ -676,10 +688,10 @@ static int open_angle_pair(const char *lib_dir, WebGlLibHandle *out_egl, WebGlLi
 }
 
 // ============================================================================
-// Handle lookup & overflow-safe buffer sizing
+// Context lookup & software resource table helpers
 // ============================================================================
 
-static BridgeCtx *lookup_ctx(uint32_t handle) {
+BridgeCtx *webgl_internal_lookup_ctx(uint32_t handle) {
     if (handle == 0) {
         return NULL;
     }
@@ -695,41 +707,360 @@ static BridgeCtx *lookup_ctx(uint32_t handle) {
     return c;
 }
 
-static int is_angle_ctx(const BridgeCtx *c) {
+int webgl_internal_is_angle_ctx(const BridgeCtx *c) {
     return c->backend_kind == WEBGL_ACTIVE_ANGLE_GLES3 || c->backend_kind == WEBGL_ACTIVE_ANGLE_GLES2;
 }
 
-static int calc_rgba_bytes(uint32_t w, uint32_t h, size_t *out_bytes) {
-    if (w == 0 || h == 0) {
+static int sw_init_tables(BridgeCtx *c, int full_sw) {
+    c->sw_syncs = (SwSync *)calloc(WEBGL_MAX_SW_SYNCS, sizeof(SwSync));
+    if (!c->sw_syncs) {
         return 0;
     }
-    uint64_t pixels = (uint64_t)w * (uint64_t)h;
-    if (pixels > (uint64_t)WEBGL_MAX_FB_BYTES / 4u) {
+    if (!full_sw) {
+        return 1;
+    }
+    c->sw_buffers  = (SwBuffer *)calloc(WEBGL_MAX_SW_BUFFERS, sizeof(SwBuffer));
+    c->sw_textures = (SwTexture *)calloc(WEBGL_MAX_SW_TEXTURES, sizeof(SwTexture));
+    c->sw_shaders  = (SwShader *)calloc(WEBGL_MAX_SW_SHADERS, sizeof(SwShader));
+    c->sw_programs = (SwProgram *)calloc(WEBGL_MAX_SW_PROGRAMS, sizeof(SwProgram));
+    c->sw_vaos     = (SwVao *)calloc(WEBGL_MAX_SW_VAOS, sizeof(SwVao));
+    c->sw_fbos     = (SwFbo *)calloc(WEBGL_MAX_SW_FBOS, sizeof(SwFbo));
+    c->sw_rbos     = (SwRbo *)calloc(WEBGL_MAX_SW_RBOS, sizeof(SwRbo));
+    c->sw_samplers = (SwSampler *)calloc(WEBGL_MAX_SW_SAMPLERS, sizeof(SwSampler));
+    c->sw_queries  = (SwQuery *)calloc(WEBGL_MAX_SW_QUERIES, sizeof(SwQuery));
+    c->sw_tfbs     = (SwTfb *)calloc(WEBGL_MAX_SW_TFBS, sizeof(SwTfb));
+    if (!c->sw_buffers || !c->sw_textures || !c->sw_shaders || !c->sw_programs ||
+        !c->sw_vaos || !c->sw_fbos || !c->sw_rbos || !c->sw_samplers ||
+        !c->sw_queries || !c->sw_tfbs) {
         return 0;
     }
-    uint64_t bytes = pixels * 4u;
-    if (bytes > (uint64_t)(SIZE_MAX)) {
-        return 0;
-    }
-    *out_bytes = (size_t)bytes;
     return 1;
 }
 
-static uint8_t float_to_u8(float v) {
-    if (v <= 0.0f || !(v == v)) {
-        return 0u;
+static void sw_teardown(BridgeCtx *c) {
+    free(c->sw_rgba);
+    c->sw_rgba = NULL;
+    c->sw_rgba_bytes = 0;
+
+    if (c->sw_buffers) {
+        for (uint32_t i = 0; i < WEBGL_MAX_SW_BUFFERS; i++) {
+            free(c->sw_buffers[i].data);
+        }
+        free(c->sw_buffers);
+        c->sw_buffers = NULL;
     }
-    if (v >= 1.0f) {
-        return 255u;
+    if (c->sw_textures) {
+        for (uint32_t i = 0; i < WEBGL_MAX_SW_TEXTURES; i++) {
+            free(c->sw_textures[i].rgba);
+        }
+        free(c->sw_textures);
+        c->sw_textures = NULL;
     }
-    return (uint8_t)(v * 255.0f + 0.5f);
+    if (c->sw_shaders) {
+        for (uint32_t i = 0; i < WEBGL_MAX_SW_SHADERS; i++) {
+            free(c->sw_shaders[i].source);
+        }
+        free(c->sw_shaders);
+        c->sw_shaders = NULL;
+    }
+    free(c->sw_programs);
+    c->sw_programs = NULL;
+    free(c->sw_vaos);
+    c->sw_vaos = NULL;
+    free(c->sw_fbos);
+    c->sw_fbos = NULL;
+    free(c->sw_rbos);
+    c->sw_rbos = NULL;
+    free(c->sw_samplers);
+    c->sw_samplers = NULL;
+    free(c->sw_queries);
+    c->sw_queries = NULL;
+    free(c->sw_syncs);
+    c->sw_syncs = NULL;
+    free(c->sw_tfbs);
+    c->sw_tfbs = NULL;
+}
+
+SwBuffer *webgl_internal_sw_find_buffer(BridgeCtx *c, uint32_t id) {
+    if (!c->sw_buffers || id == 0) {
+        return NULL;
+    }
+    for (uint32_t i = 0; i < WEBGL_MAX_SW_BUFFERS; i++) {
+        if (c->sw_buffers[i].active && c->sw_buffers[i].id == id) {
+            return &c->sw_buffers[i];
+        }
+    }
+    return NULL;
+}
+
+SwBuffer *webgl_internal_sw_bound_buffer(BridgeCtx *c, uint32_t target) {
+    uint32_t id = 0;
+    if (target == WEBGL_GL_ARRAY_BUFFER) {
+        id = c->bound_array_buf;
+    } else if (target == WEBGL_GL_ELEMENT_ARRAY_BUFFER) {
+        if (c->bound_vao != 0) {
+            SwVao *v = webgl_internal_sw_find_vao(c, c->bound_vao);
+            id = v ? v->ebo_id : 0u;
+        } else {
+            id = c->bound_element_buf;
+        }
+    } else if (target == WEBGL_GL_UNIFORM_BUFFER) {
+        id = c->bound_uniform_buf;
+    } else if (target == WEBGL_GL_COPY_READ_BUFFER) {
+        id = c->bound_copy_read_buf;
+    } else if (target == WEBGL_GL_COPY_WRITE_BUFFER) {
+        id = c->bound_copy_write_buf;
+    } else if (target == WEBGL_GL_PIXEL_PACK_BUFFER) {
+        id = c->bound_pixel_pack_buf;
+    } else if (target == WEBGL_GL_PIXEL_UNPACK_BUFFER) {
+        id = c->bound_pixel_unpack_buf;
+    } else if (target == WEBGL_GL_TRANSFORM_FEEDBACK_BUFFER) {
+        id = c->bound_tfb_buf;
+    }
+    return webgl_internal_sw_find_buffer(c, id);
+}
+
+SwTexture *webgl_internal_sw_find_texture(BridgeCtx *c, uint32_t id) {
+    if (!c->sw_textures || id == 0) {
+        return NULL;
+    }
+    for (uint32_t i = 0; i < WEBGL_MAX_SW_TEXTURES; i++) {
+        if (c->sw_textures[i].active && c->sw_textures[i].id == id) {
+            return &c->sw_textures[i];
+        }
+    }
+    return NULL;
+}
+
+SwTexture *webgl_internal_sw_bound_texture(BridgeCtx *c, uint32_t target) {
+    uint32_t u = c->active_tex_unit < 32u ? c->active_tex_unit : 0u;
+    uint32_t id = 0;
+    if (target == WEBGL_GL_TEXTURE_2D) {
+        id = c->bound_tex_2d[u];
+    } else if (target == WEBGL_GL_TEXTURE_CUBE_MAP ||
+               (target >= WEBGL_GL_TEXTURE_CUBE_MAP_POSITIVE_X &&
+                target <= WEBGL_GL_TEXTURE_CUBE_MAP_NEGATIVE_Z)) {
+        id = c->bound_tex_cube[u];
+    } else if (target == WEBGL_GL_TEXTURE_3D) {
+        id = c->bound_tex_3d[u];
+    } else if (target == WEBGL_GL_TEXTURE_2D_ARRAY) {
+        id = c->bound_tex_2d_array[u];
+    }
+    return webgl_internal_sw_find_texture(c, id);
+}
+
+SwShader *webgl_internal_sw_find_shader(BridgeCtx *c, uint32_t id) {
+    if (!c->sw_shaders || id == 0) {
+        return NULL;
+    }
+    for (uint32_t i = 0; i < WEBGL_MAX_SW_SHADERS; i++) {
+        if (c->sw_shaders[i].active && c->sw_shaders[i].id == id) {
+            return &c->sw_shaders[i];
+        }
+    }
+    return NULL;
+}
+
+SwProgram *webgl_internal_sw_find_program(BridgeCtx *c, uint32_t id) {
+    if (!c->sw_programs || id == 0) {
+        return NULL;
+    }
+    for (uint32_t i = 0; i < WEBGL_MAX_SW_PROGRAMS; i++) {
+        if (c->sw_programs[i].active && c->sw_programs[i].id == id) {
+            return &c->sw_programs[i];
+        }
+    }
+    return NULL;
+}
+
+SwVao *webgl_internal_sw_find_vao(BridgeCtx *c, uint32_t id) {
+    if (!c->sw_vaos || id == 0) {
+        return NULL;
+    }
+    for (uint32_t i = 0; i < WEBGL_MAX_SW_VAOS; i++) {
+        if (c->sw_vaos[i].active && c->sw_vaos[i].id == id) {
+            return &c->sw_vaos[i];
+        }
+    }
+    return NULL;
+}
+
+SwFbo *webgl_internal_sw_find_fbo(BridgeCtx *c, uint32_t id) {
+    if (!c->sw_fbos || id == 0) {
+        return NULL;
+    }
+    for (uint32_t i = 0; i < WEBGL_MAX_SW_FBOS; i++) {
+        if (c->sw_fbos[i].active && c->sw_fbos[i].id == id) {
+            return &c->sw_fbos[i];
+        }
+    }
+    return NULL;
+}
+
+SwRbo *webgl_internal_sw_find_rbo(BridgeCtx *c, uint32_t id) {
+    if (!c->sw_rbos || id == 0) {
+        return NULL;
+    }
+    for (uint32_t i = 0; i < WEBGL_MAX_SW_RBOS; i++) {
+        if (c->sw_rbos[i].active && c->sw_rbos[i].id == id) {
+            return &c->sw_rbos[i];
+        }
+    }
+    return NULL;
+}
+
+SwSampler *webgl_internal_sw_find_sampler(BridgeCtx *c, uint32_t id) {
+    if (!c->sw_samplers || id == 0) {
+        return NULL;
+    }
+    for (uint32_t i = 0; i < WEBGL_MAX_SW_SAMPLERS; i++) {
+        if (c->sw_samplers[i].active && c->sw_samplers[i].id == id) {
+            return &c->sw_samplers[i];
+        }
+    }
+    return NULL;
+}
+
+SwQuery *webgl_internal_sw_find_query(BridgeCtx *c, uint32_t id) {
+    if (!c->sw_queries || id == 0) {
+        return NULL;
+    }
+    for (uint32_t i = 0; i < WEBGL_MAX_SW_QUERIES; i++) {
+        if (c->sw_queries[i].active && c->sw_queries[i].id == id) {
+            return &c->sw_queries[i];
+        }
+    }
+    return NULL;
+}
+
+SwSync *webgl_internal_sw_find_sync(BridgeCtx *c, uint32_t id) {
+    if (!c->sw_syncs || id == 0) {
+        return NULL;
+    }
+    for (uint32_t i = 0; i < WEBGL_MAX_SW_SYNCS; i++) {
+        if (c->sw_syncs[i].active && c->sw_syncs[i].id == id) {
+            return &c->sw_syncs[i];
+        }
+    }
+    return NULL;
+}
+
+SwTfb *webgl_internal_sw_find_tfb(BridgeCtx *c, uint32_t id) {
+    if (!c->sw_tfbs || id == 0) {
+        return NULL;
+    }
+    for (uint32_t i = 0; i < WEBGL_MAX_SW_TFBS; i++) {
+        if (c->sw_tfbs[i].active && c->sw_tfbs[i].id == id) {
+            return &c->sw_tfbs[i];
+        }
+    }
+    return NULL;
+}
+
+SwQuery *webgl_internal_sw_alloc_query(BridgeCtx *c, uint32_t *out_id) {
+    if (!c->sw_queries) {
+        return NULL;
+    }
+    for (uint32_t i = 0; i < WEBGL_MAX_SW_QUERIES; i++) {
+        if (!c->sw_queries[i].active) {
+            memset(&c->sw_queries[i], 0, sizeof(c->sw_queries[i]));
+            c->sw_queries[i].active = 1;
+            c->sw_queries[i].id = c->next_sw_id++;
+            if (out_id) {
+                *out_id = c->sw_queries[i].id;
+            }
+            return &c->sw_queries[i];
+        }
+    }
+    return NULL;
+}
+
+SwSync *webgl_internal_sw_alloc_sync(BridgeCtx *c, uint32_t *out_id) {
+    if (!c->sw_syncs) {
+        return NULL;
+    }
+    for (uint32_t i = 0; i < WEBGL_MAX_SW_SYNCS; i++) {
+        if (!c->sw_syncs[i].active) {
+            memset(&c->sw_syncs[i], 0, sizeof(c->sw_syncs[i]));
+            c->sw_syncs[i].active = 1;
+            c->sw_syncs[i].id = c->next_sw_id++;
+            if (out_id) {
+                *out_id = c->sw_syncs[i].id;
+            }
+            return &c->sw_syncs[i];
+        }
+    }
+    return NULL;
+}
+
+SwTfb *webgl_internal_sw_alloc_tfb(BridgeCtx *c, uint32_t *out_id) {
+    if (!c->sw_tfbs) {
+        return NULL;
+    }
+    for (uint32_t i = 0; i < WEBGL_MAX_SW_TFBS; i++) {
+        if (!c->sw_tfbs[i].active) {
+            memset(&c->sw_tfbs[i], 0, sizeof(c->sw_tfbs[i]));
+            c->sw_tfbs[i].active = 1;
+            c->sw_tfbs[i].id = c->next_sw_id++;
+            if (out_id) {
+                *out_id = c->sw_tfbs[i].id;
+            }
+            return &c->sw_tfbs[i];
+        }
+    }
+    return NULL;
+}
+
+static int is_ident_char(char ch) {
+    return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+           (ch >= '0' && ch <= '9') || ch == '_';
+}
+
+int webgl_internal_source_contains_ident(const char *src, size_t src_len, const char *name, size_t name_len) {
+    if (!src || name_len == 0 || name_len > src_len) {
+        return 0;
+    }
+    size_t limit = src_len - name_len;
+    for (size_t i = 0; i <= limit; i++) {
+        if (memcmp(src + i, name, name_len) == 0) {
+            int left_ok = (i == 0) || !is_ident_char(src[i - 1]);
+            int right_ok = (i + name_len == src_len) || !is_ident_char(src[i + name_len]);
+            if (left_ok && right_ok) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+int32_t webgl_internal_sw_hash_location(const char *name, size_t len) {
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < len; i++) {
+        h ^= (uint8_t)name[i];
+        h *= 16777619u;
+    }
+    return (int32_t)(h & 0x7FFFu);
 }
 
 // ============================================================================
 // ANGLE offscreen FBO lifecycle
 // ============================================================================
 
-static int angle_create_offscreen_fbo(BridgeCtx *c, uint32_t w, uint32_t h) {
+static int angle_create_offscreen_fbo(BridgeCtx *c, uint32_t w, uint32_t h, int use_es3) {
+    WebGlInt prev_tex = 0;
+    WebGlInt prev_rbo = 0;
+    WebGlInt prev_draw_fbo = 0;
+    WebGlInt prev_read_fbo = 0;
+    c->gl.glGetIntegerv(WEBGL_GL_TEXTURE_BINDING_2D, &prev_tex);
+    c->gl.glGetIntegerv(WEBGL_GL_RENDERBUFFER_BINDING, &prev_rbo);
+    c->gl.glGetIntegerv(WEBGL_GL_FRAMEBUFFER_BINDING, &prev_draw_fbo);
+    if (use_es3) {
+        c->gl.glGetIntegerv(WEBGL_GL_READ_FRAMEBUFFER_BINDING, &prev_read_fbo);
+    } else {
+        prev_read_fbo = prev_draw_fbo;
+    }
+
+    WebGlUint old_default_fbo = c->default_fbo;
     if (c->default_fbo != 0) {
         c->gl.glDeleteFramebuffers(1, &c->default_fbo);
         c->default_fbo = 0;
@@ -747,6 +1078,8 @@ static int angle_create_offscreen_fbo(BridgeCtx *c, uint32_t w, uint32_t h) {
     c->gl.glGenTextures(1, &c->default_color_tex);
     c->gl.glGenRenderbuffers(1, &c->default_depth_rbo);
     if (c->default_fbo == 0 || c->default_color_tex == 0 || c->default_depth_rbo == 0) {
+        c->gl.glBindTexture(WEBGL_GL_TEXTURE_2D, (WebGlUint)prev_tex);
+        c->gl.glBindRenderbuffer(WEBGL_GL_RENDERBUFFER, (WebGlUint)prev_rbo);
         return 0;
     }
 
@@ -767,14 +1100,6 @@ static int angle_create_offscreen_fbo(BridgeCtx *c, uint32_t w, uint32_t h) {
         NULL
     );
 
-    c->gl.glBindRenderbuffer(WEBGL_GL_RENDERBUFFER, c->default_depth_rbo);
-    c->gl.glRenderbufferStorage(
-        WEBGL_GL_RENDERBUFFER,
-        WEBGL_GL_DEPTH_COMPONENT16,
-        (WebGlSizei)w,
-        (WebGlSizei)h
-    );
-
     c->gl.glBindFramebuffer(WEBGL_GL_FRAMEBUFFER, c->default_fbo);
     c->gl.glFramebufferTexture2D(
         WEBGL_GL_FRAMEBUFFER,
@@ -783,15 +1108,64 @@ static int angle_create_offscreen_fbo(BridgeCtx *c, uint32_t w, uint32_t h) {
         c->default_color_tex,
         0
     );
-    c->gl.glFramebufferRenderbuffer(
-        WEBGL_GL_FRAMEBUFFER,
-        WEBGL_GL_DEPTH_ATTACHMENT,
-        WEBGL_GL_RENDERBUFFER,
-        c->default_depth_rbo
-    );
 
-    WebGlEnum status = c->gl.glCheckFramebufferStatus(WEBGL_GL_FRAMEBUFFER);
+    c->gl.glBindRenderbuffer(WEBGL_GL_RENDERBUFFER, c->default_depth_rbo);
+    WebGlEnum status = 0;
+    if (use_es3) {
+        c->gl.glRenderbufferStorage(
+            WEBGL_GL_RENDERBUFFER,
+            WEBGL_GL_DEPTH24_STENCIL8,
+            (WebGlSizei)w,
+            (WebGlSizei)h
+        );
+        c->gl.glFramebufferRenderbuffer(
+            WEBGL_GL_FRAMEBUFFER,
+            WEBGL_GL_DEPTH_STENCIL_ATTACHMENT,
+            WEBGL_GL_RENDERBUFFER,
+            c->default_depth_rbo
+        );
+        status = c->gl.glCheckFramebufferStatus(WEBGL_GL_FRAMEBUFFER);
+    }
+    if (status != WEBGL_GL_FRAMEBUFFER_COMPLETE) {
+        if (use_es3) {
+            c->gl.glFramebufferRenderbuffer(
+                WEBGL_GL_FRAMEBUFFER,
+                WEBGL_GL_DEPTH_STENCIL_ATTACHMENT,
+                WEBGL_GL_RENDERBUFFER,
+                0
+            );
+        }
+        c->gl.glRenderbufferStorage(
+            WEBGL_GL_RENDERBUFFER,
+            WEBGL_GL_DEPTH_COMPONENT16,
+            (WebGlSizei)w,
+            (WebGlSizei)h
+        );
+        c->gl.glFramebufferRenderbuffer(
+            WEBGL_GL_FRAMEBUFFER,
+            WEBGL_GL_DEPTH_ATTACHMENT,
+            WEBGL_GL_RENDERBUFFER,
+            c->default_depth_rbo
+        );
+        status = c->gl.glCheckFramebufferStatus(WEBGL_GL_FRAMEBUFFER);
+    }
+
     c->gl.glViewport(0, 0, (WebGlSizei)w, (WebGlSizei)h);
+    c->gl.glScissor(0, 0, (WebGlSizei)w, (WebGlSizei)h);
+
+    // Restore caller's previously bound texture, renderbuffer, and framebuffer(s).
+    c->gl.glBindTexture(WEBGL_GL_TEXTURE_2D, (WebGlUint)prev_tex);
+    c->gl.glBindRenderbuffer(WEBGL_GL_RENDERBUFFER, (WebGlUint)prev_rbo);
+    WebGlUint restore_draw = ((WebGlUint)prev_draw_fbo == 0u || (WebGlUint)prev_draw_fbo == old_default_fbo)
+        ? c->default_fbo : (WebGlUint)prev_draw_fbo;
+    WebGlUint restore_read = ((WebGlUint)prev_read_fbo == 0u || (WebGlUint)prev_read_fbo == old_default_fbo)
+        ? c->default_fbo : (WebGlUint)prev_read_fbo;
+    if (use_es3 && restore_draw != restore_read) {
+        c->gl.glBindFramebuffer(WEBGL_GL_DRAW_FRAMEBUFFER, restore_draw);
+        c->gl.glBindFramebuffer(WEBGL_GL_READ_FRAMEBUFFER, restore_read);
+    } else {
+        c->gl.glBindFramebuffer(WEBGL_GL_FRAMEBUFFER, restore_draw);
+    }
     return status == WEBGL_GL_FRAMEBUFFER_COMPLETE ? 1 : 0;
 }
 
@@ -799,6 +1173,14 @@ static void angle_teardown(BridgeCtx *c) {
     if (c->egl_dpy != WEBGL_EGL_NO_DISPLAY && c->egl.eglMakeCurrent) {
         if (c->egl_ctx != WEBGL_EGL_NO_CONTEXT && c->egl_surf != WEBGL_EGL_NO_SURFACE) {
             c->egl.eglMakeCurrent(c->egl_dpy, c->egl_surf, c->egl_surf, c->egl_ctx);
+            if (c->sw_syncs && c->gl.glDeleteSync) {
+                for (uint32_t i = 0; i < WEBGL_MAX_SW_SYNCS; i++) {
+                    if (c->sw_syncs[i].active && c->sw_syncs[i].native_sync) {
+                        c->gl.glDeleteSync(c->sw_syncs[i].native_sync);
+                        c->sw_syncs[i].native_sync = NULL;
+                    }
+                }
+            }
             if (c->default_fbo && c->gl.glDeleteFramebuffers) {
                 c->gl.glDeleteFramebuffers(1, &c->default_fbo);
             }
@@ -920,101 +1302,12 @@ static int try_init_angle(BridgeCtx *c, uint32_t w, uint32_t h, const char *lib_
         angle_teardown(c);
         return 0;
     }
-    if (!angle_create_offscreen_fbo(c, w, h)) {
+    if (!angle_create_offscreen_fbo(c, w, h, es3)) {
         angle_teardown(c);
         return 0;
     }
     c->backend_kind = es3 ? WEBGL_ACTIVE_ANGLE_GLES3 : WEBGL_ACTIVE_ANGLE_GLES2;
     return 1;
-}
-
-// ============================================================================
-// Software fallback helpers
-// ============================================================================
-
-static void sw_teardown(BridgeCtx *c) {
-    free(c->sw_rgba);
-    c->sw_rgba = NULL;
-    c->sw_rgba_bytes = 0;
-    for (uint32_t i = 0; i < WEBGL_MAX_SW_SHADERS; i++) {
-        free(c->sw_shaders[i].source);
-        c->sw_shaders[i].source = NULL;
-        c->sw_shaders[i].active = 0;
-    }
-    memset(c->sw_programs, 0, sizeof(c->sw_programs));
-    memset(c->sw_fbos, 0, sizeof(c->sw_fbos));
-}
-
-static SwShader *sw_find_shader(BridgeCtx *c, uint32_t id) {
-    for (uint32_t i = 0; i < WEBGL_MAX_SW_SHADERS; i++) {
-        if (c->sw_shaders[i].active && c->sw_shaders[i].id == id) {
-            return &c->sw_shaders[i];
-        }
-    }
-    return NULL;
-}
-
-static SwProgram *sw_find_program(BridgeCtx *c, uint32_t id) {
-    for (uint32_t i = 0; i < WEBGL_MAX_SW_PROGRAMS; i++) {
-        if (c->sw_programs[i].active && c->sw_programs[i].id == id) {
-            return &c->sw_programs[i];
-        }
-    }
-    return NULL;
-}
-
-static SwFbo *sw_find_fbo(BridgeCtx *c, uint32_t id) {
-    for (uint32_t i = 0; i < WEBGL_MAX_SW_FBOS; i++) {
-        if (c->sw_fbos[i].active && c->sw_fbos[i].id == id) {
-            return &c->sw_fbos[i];
-        }
-    }
-    return NULL;
-}
-
-static int is_ident_char(char ch) {
-    return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
-           (ch >= '0' && ch <= '9') || ch == '_';
-}
-
-static int source_contains_ident(const char *src, size_t src_len, const char *name, size_t name_len) {
-    if (!src || name_len == 0 || name_len > src_len) {
-        return 0;
-    }
-    size_t limit = src_len - name_len;
-    for (size_t i = 0; i <= limit; i++) {
-        if (memcmp(src + i, name, name_len) == 0) {
-            int left_ok = (i == 0) || !is_ident_char(src[i - 1]);
-            int right_ok = (i + name_len == src_len) || !is_ident_char(src[i + name_len]);
-            if (left_ok && right_ok) {
-                return 1;
-            }
-        }
-    }
-    return 0;
-}
-
-static int32_t sw_hash_location(const char *name, size_t len) {
-    uint32_t h = 2166136261u;
-    for (size_t i = 0; i < len; i++) {
-        h ^= (uint8_t)name[i];
-        h *= 16777619u;
-    }
-    return (int32_t)(h & 0x7FFFu);
-}
-
-static int copy_log_to_slice(const char *msg, WebGlBytesRw dst) {
-    if (!bytes_rw_valid(dst)) {
-        return 0;
-    }
-    size_t n = strlen(msg);
-    if ((int64_t)n > dst.len) {
-        n = (size_t)dst.len;
-    }
-    if (n > 0) {
-        memcpy(dst.data, msg, n);
-    }
-    return (int32_t)n;
 }
 
 // ============================================================================
@@ -1024,7 +1317,7 @@ static int copy_log_to_slice(const char *msg, WebGlBytesRw dst) {
 int32_t webgl_bridge_probe_angle(WebGlBytesRo lib_dir) {
     char dir_buf[WEBGL_MAX_PATH_BYTES];
     dir_buf[0] = '\0';
-    if (lib_dir.len > 0 && !copy_cstr_bounded(lib_dir, dir_buf, sizeof(dir_buf))) {
+    if (lib_dir.len > 0 && !webgl_internal_copy_cstr_bounded(lib_dir, dir_buf, sizeof(dir_buf))) {
         return 0;
     }
     WebGlLibHandle egl_lib = NULL;
@@ -1050,12 +1343,12 @@ uint32_t webgl_bridge_create_context(
         *out_active_backend = WEBGL_ACTIVE_NONE;
     }
     size_t fb_bytes = 0;
-    if (!calc_rgba_bytes(width, height, &fb_bytes)) {
+    if (!webgl_internal_calc_rgba_bytes(width, height, &fb_bytes)) {
         return 0;
     }
     char dir_buf[WEBGL_MAX_PATH_BYTES];
     dir_buf[0] = '\0';
-    if (lib_dir.len > 0 && !copy_cstr_bounded(lib_dir, dir_buf, sizeof(dir_buf))) {
+    if (lib_dir.len > 0 && !webgl_internal_copy_cstr_bounded(lib_dir, dir_buf, sizeof(dir_buf))) {
         return 0;
     }
 
@@ -1074,8 +1367,20 @@ uint32_t webgl_bridge_create_context(
     memset(c, 0, sizeof(*c));
     c->width = width;
     c->height = height;
+    c->viewport_w = (int32_t)width;
+    c->viewport_h = (int32_t)height;
     c->scissor_w = (int32_t)width;
     c->scissor_h = (int32_t)height;
+    c->clear_depth = 1.0f;
+    c->color_mask[0] = 1;
+    c->color_mask[1] = 1;
+    c->color_mask[2] = 1;
+    c->color_mask[3] = 1;
+    c->depth_mask = 1;
+    c->stencil_mask_front = 0xFFFFFFFFu;
+    c->stencil_mask_back = 0xFFFFFFFFu;
+    c->pack_alignment = 4;
+    c->unpack_alignment = 4;
     c->next_sw_id = 1u;
 
     int angle_ok = 0;
@@ -1085,12 +1390,18 @@ uint32_t webgl_bridge_create_context(
 
     if (!angle_ok) {
         c->sw_rgba = (uint8_t *)calloc(1, fb_bytes);
-        if (!c->sw_rgba) {
+        if (!c->sw_rgba || !sw_init_tables(c, 1)) {
+            sw_teardown(c);
             memset(c, 0, sizeof(*c));
             return 0;
         }
         c->sw_rgba_bytes = fb_bytes;
         c->backend_kind = WEBGL_ACTIVE_SOFTWARE_NULL;
+    } else if (!sw_init_tables(c, 0)) {
+        angle_teardown(c);
+        sw_teardown(c);
+        memset(c, 0, sizeof(*c));
+        return 0;
     }
 
     g_ctx_gen[slot_idx] = (g_ctx_gen[slot_idx] + 1u) & 0x00FFFFFFu;
@@ -1107,11 +1418,11 @@ uint32_t webgl_bridge_create_context(
 }
 
 void webgl_bridge_destroy_context(uint32_t handle) {
-    BridgeCtx *c = lookup_ctx(handle);
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
     if (!c) {
         return;
     }
-    if (is_angle_ctx(c)) {
+    if (webgl_internal_is_angle_ctx(c)) {
         angle_teardown(c);
     }
     sw_teardown(c);
@@ -1119,19 +1430,20 @@ void webgl_bridge_destroy_context(uint32_t handle) {
 }
 
 int32_t webgl_bridge_resize(uint32_t handle, uint32_t width, uint32_t height) {
-    BridgeCtx *c = lookup_ctx(handle);
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
     if (!c) {
         return 0;
     }
     size_t fb_bytes = 0;
-    if (!calc_rgba_bytes(width, height, &fb_bytes)) {
+    if (!webgl_internal_calc_rgba_bytes(width, height, &fb_bytes)) {
         return 0;
     }
-    if (is_angle_ctx(c)) {
+    if (webgl_internal_is_angle_ctx(c)) {
         if (c->egl.eglMakeCurrent(c->egl_dpy, c->egl_surf, c->egl_surf, c->egl_ctx) != WEBGL_EGL_TRUE) {
             return 0;
         }
-        if (!angle_create_offscreen_fbo(c, width, height)) {
+        int use_es3 = (c->backend_kind == WEBGL_ACTIVE_ANGLE_GLES3) ? 1 : 0;
+        if (!angle_create_offscreen_fbo(c, width, height, use_es3)) {
             return 0;
         }
     } else {
@@ -1145,23 +1457,31 @@ int32_t webgl_bridge_resize(uint32_t handle, uint32_t width, uint32_t height) {
     }
     c->width = width;
     c->height = height;
+    c->viewport_x = 0;
+    c->viewport_y = 0;
+    c->viewport_w = (int32_t)width;
+    c->viewport_h = (int32_t)height;
+    c->scissor_x = 0;
+    c->scissor_y = 0;
+    c->scissor_w = (int32_t)width;
+    c->scissor_h = (int32_t)height;
     return 1;
 }
 
 int32_t webgl_bridge_make_current(uint32_t handle) {
-    BridgeCtx *c = lookup_ctx(handle);
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
     if (!c) {
         return 0;
     }
-    if (!is_angle_ctx(c)) {
+    if (!webgl_internal_is_angle_ctx(c)) {
         return 1;
     }
     return c->egl.eglMakeCurrent(c->egl_dpy, c->egl_surf, c->egl_surf, c->egl_ctx) == WEBGL_EGL_TRUE ? 1 : 0;
 }
 
 uint32_t webgl_bridge_get_error(uint32_t handle) {
-    BridgeCtx *c = lookup_ctx(handle);
-    if (!c || !is_angle_ctx(c)) {
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
+    if (!c || !webgl_internal_is_angle_ctx(c)) {
         return WEBGL_GL_NO_ERROR;
     }
     return c->gl.glGetError();
@@ -1170,33 +1490,115 @@ uint32_t webgl_bridge_get_error(uint32_t handle) {
 // ---- Buffers ---------------------------------------------------------------
 
 uint32_t webgl_bridge_create_buffer(uint32_t handle) {
-    BridgeCtx *c = lookup_ctx(handle);
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
     if (!c) {
         return 0;
     }
-    if (is_angle_ctx(c)) {
+    if (webgl_internal_is_angle_ctx(c)) {
         WebGlUint id = 0;
         c->gl.glGenBuffers(1, &id);
         return id;
     }
-    return c->next_sw_id++;
+    if (!c->sw_buffers) {
+        return 0;
+    }
+    for (uint32_t i = 0; i < WEBGL_MAX_SW_BUFFERS; i++) {
+        if (!c->sw_buffers[i].active) {
+            memset(&c->sw_buffers[i], 0, sizeof(c->sw_buffers[i]));
+            c->sw_buffers[i].active = 1;
+            c->sw_buffers[i].id = c->next_sw_id++;
+            return c->sw_buffers[i].id;
+        }
+    }
+    return 0;
 }
 
 void webgl_bridge_delete_buffer(uint32_t handle, uint32_t id) {
-    BridgeCtx *c = lookup_ctx(handle);
-    if (!c || id == 0 || !is_angle_ctx(c)) {
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
+    if (!c || id == 0) {
         return;
     }
-    WebGlUint bid = id;
-    c->gl.glDeleteBuffers(1, &bid);
+    if (webgl_internal_is_angle_ctx(c)) {
+        WebGlUint bid = id;
+        c->gl.glDeleteBuffers(1, &bid);
+        return;
+    }
+    if (c->bound_array_buf == id) { c->bound_array_buf = 0; }
+    if (c->bound_element_buf == id) { c->bound_element_buf = 0; }
+    if (c->bound_uniform_buf == id) { c->bound_uniform_buf = 0; }
+    if (c->bound_copy_read_buf == id) { c->bound_copy_read_buf = 0; }
+    if (c->bound_copy_write_buf == id) { c->bound_copy_write_buf = 0; }
+    if (c->bound_pixel_pack_buf == id) { c->bound_pixel_pack_buf = 0; }
+    if (c->bound_pixel_unpack_buf == id) { c->bound_pixel_unpack_buf = 0; }
+    if (c->bound_tfb_buf == id) { c->bound_tfb_buf = 0; }
+    if (c->sw_vaos) {
+        for (uint32_t i = 0; i < WEBGL_MAX_SW_VAOS; i++) {
+            if (c->sw_vaos[i].active && c->sw_vaos[i].ebo_id == id) {
+                c->sw_vaos[i].ebo_id = 0;
+            }
+        }
+    }
+    SwBuffer *buf = webgl_internal_sw_find_buffer(c, id);
+    if (buf) {
+        free(buf->data);
+        memset(buf, 0, sizeof(*buf));
+    }
 }
 
 void webgl_bridge_bind_buffer(uint32_t handle, uint32_t target, uint32_t id) {
-    BridgeCtx *c = lookup_ctx(handle);
-    if (!c || !is_angle_ctx(c)) {
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
+    if (!c) {
         return;
     }
-    c->gl.glBindBuffer(target, id);
+    if (target == WEBGL_GL_ARRAY_BUFFER) {
+        c->bound_array_buf = id;
+    } else if (target == WEBGL_GL_ELEMENT_ARRAY_BUFFER) {
+        if (c->bound_vao != 0 && c->sw_vaos) {
+            SwVao *v = webgl_internal_sw_find_vao(c, c->bound_vao);
+            if (v) { v->ebo_id = id; }
+        } else {
+            c->bound_element_buf = id;
+        }
+    } else if (target == WEBGL_GL_UNIFORM_BUFFER) {
+        c->bound_uniform_buf = id;
+    } else if (target == WEBGL_GL_COPY_READ_BUFFER) {
+        c->bound_copy_read_buf = id;
+    } else if (target == WEBGL_GL_COPY_WRITE_BUFFER) {
+        c->bound_copy_write_buf = id;
+    } else if (target == WEBGL_GL_PIXEL_PACK_BUFFER) {
+        c->bound_pixel_pack_buf = id;
+    } else if (target == WEBGL_GL_PIXEL_UNPACK_BUFFER) {
+        c->bound_pixel_unpack_buf = id;
+    } else if (target == WEBGL_GL_TRANSFORM_FEEDBACK_BUFFER) {
+        c->bound_tfb_buf = id;
+    }
+    if (webgl_internal_is_angle_ctx(c)) {
+        c->gl.glBindBuffer(target, id);
+    }
+}
+
+static void angle_zero_buffer_data(BridgeCtx *c, uint32_t target, uint64_t byte_len, uint32_t usage) {
+    if (byte_len == 0) {
+        c->gl.glBufferData(target, 0, NULL, usage);
+        return;
+    }
+    if (byte_len <= 1048576u) {
+        uint8_t *zeros = (uint8_t *)calloc(1, (size_t)byte_len);
+        if (zeros) {
+            c->gl.glBufferData(target, (WebGlSizeiptr)byte_len, zeros, usage);
+            free(zeros);
+            return;
+        }
+    }
+    c->gl.glBufferData(target, (WebGlSizeiptr)byte_len, NULL, usage);
+    static const uint8_t kZeroChunk[65536] = {0};
+    uint64_t off = 0;
+    while (off < byte_len) {
+        uint64_t rem = byte_len - off;
+        uint64_t chunk = rem > sizeof(kZeroChunk) ? sizeof(kZeroChunk) : rem;
+        c->gl.glBufferSubData(target, (WebGlIntptr)off, (WebGlSizeiptr)chunk, kZeroChunk);
+        off += chunk;
+    }
 }
 
 void webgl_bridge_buffer_data(
@@ -1206,26 +1608,47 @@ void webgl_bridge_buffer_data(
     WebGlBytesRo data,
     uint32_t     usage
 ) {
-    BridgeCtx *c = lookup_ctx(handle);
-    if (!c || !bytes_ro_valid(data) || !is_angle_ctx(c)) {
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
+    if (!c || !webgl_internal_bytes_ro_valid(data)) {
         return;
     }
     if (byte_len > (uint64_t)PTRDIFF_MAX) {
         return;
     }
-    const void *ptr = NULL;
-    if (data.len > 0) {
-        if ((uint64_t)data.len < byte_len) {
+    if (data.len > 0 && (uint64_t)data.len < byte_len) {
+        return;
+    }
+    if (webgl_internal_is_angle_ctx(c)) {
+        if (data.len > 0) {
+            c->gl.glBufferData(target, (WebGlSizeiptr)byte_len, data.data, usage);
+        } else {
+            angle_zero_buffer_data(c, target, byte_len, usage);
+        }
+        return;
+    }
+    SwBuffer *buf = webgl_internal_sw_bound_buffer(c, target);
+    if (!buf) {
+        return;
+    }
+    uint8_t *mem = NULL;
+    if (byte_len > 0) {
+        mem = (uint8_t *)calloc(1, (size_t)byte_len);
+        if (!mem) {
             return;
         }
-        ptr = data.data;
+        if (data.len > 0) {
+            memcpy(mem, data.data, (size_t)byte_len);
+        }
     }
-    c->gl.glBufferData(target, (WebGlSizeiptr)byte_len, ptr, usage);
+    free(buf->data);
+    buf->data = mem;
+    buf->byte_len = (size_t)byte_len;
+    buf->usage = usage;
 }
 
 void webgl_bridge_buffer_sub_data(uint32_t handle, uint32_t target, uint64_t offset, WebGlBytesRo data) {
-    BridgeCtx *c = lookup_ctx(handle);
-    if (!c || !bytes_ro_valid(data) || !is_angle_ctx(c)) {
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
+    if (!c || !webgl_internal_bytes_ro_valid(data)) {
         return;
     }
     if (offset > (uint64_t)PTRDIFF_MAX || (uint64_t)data.len > (uint64_t)PTRDIFF_MAX) {
@@ -1234,42 +1657,54 @@ void webgl_bridge_buffer_sub_data(uint32_t handle, uint32_t target, uint64_t off
     if (data.len == 0) {
         return;
     }
-    c->gl.glBufferSubData(target, (WebGlIntptr)offset, (WebGlSizeiptr)data.len, data.data);
+    if (webgl_internal_is_angle_ctx(c)) {
+        c->gl.glBufferSubData(target, (WebGlIntptr)offset, (WebGlSizeiptr)data.len, data.data);
+        return;
+    }
+    SwBuffer *buf = webgl_internal_sw_bound_buffer(c, target);
+    if (!buf || !buf->data) {
+        return;
+    }
+    if (offset <= (uint64_t)buf->byte_len && (uint64_t)data.len <= (uint64_t)buf->byte_len - offset) {
+        memcpy(buf->data + (size_t)offset, data.data, (size_t)data.len);
+    }
 }
 
 // ---- Shaders & Programs ----------------------------------------------------
 
 uint32_t webgl_bridge_create_shader(uint32_t handle, uint32_t shader_type) {
-    BridgeCtx *c = lookup_ctx(handle);
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
     if (!c) {
         return 0;
     }
-    if (is_angle_ctx(c)) {
+    if (webgl_internal_is_angle_ctx(c)) {
         return c->gl.glCreateShader(shader_type);
     }
-    uint32_t id = c->next_sw_id++;
+    if (!c->sw_shaders) {
+        return 0;
+    }
     for (uint32_t i = 0; i < WEBGL_MAX_SW_SHADERS; i++) {
         if (!c->sw_shaders[i].active) {
             memset(&c->sw_shaders[i], 0, sizeof(c->sw_shaders[i]));
             c->sw_shaders[i].active = 1;
-            c->sw_shaders[i].id = id;
+            c->sw_shaders[i].id = c->next_sw_id++;
             c->sw_shaders[i].shader_type = shader_type;
-            break;
+            return c->sw_shaders[i].id;
         }
     }
-    return id;
+    return 0;
 }
 
 void webgl_bridge_delete_shader(uint32_t handle, uint32_t id) {
-    BridgeCtx *c = lookup_ctx(handle);
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
     if (!c || id == 0) {
         return;
     }
-    if (is_angle_ctx(c)) {
+    if (webgl_internal_is_angle_ctx(c)) {
         c->gl.glDeleteShader(id);
         return;
     }
-    SwShader *sh = sw_find_shader(c, id);
+    SwShader *sh = webgl_internal_sw_find_shader(c, id);
     if (sh) {
         free(sh->source);
         memset(sh, 0, sizeof(*sh));
@@ -1277,17 +1712,17 @@ void webgl_bridge_delete_shader(uint32_t handle, uint32_t id) {
 }
 
 void webgl_bridge_shader_source(uint32_t handle, uint32_t id, WebGlBytesRo src) {
-    BridgeCtx *c = lookup_ctx(handle);
-    if (!c || id == 0 || !bytes_ro_valid(src)) {
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
+    if (!c || id == 0 || !webgl_internal_bytes_ro_valid(src)) {
         return;
     }
-    if (is_angle_ctx(c)) {
+    if (webgl_internal_is_angle_ctx(c)) {
         const char *ptr = src.len > 0 ? (const char *)src.data : "";
         WebGlInt len = (WebGlInt)src.len;
         c->gl.glShaderSource(id, 1, &ptr, &len);
         return;
     }
-    SwShader *sh = sw_find_shader(c, id);
+    SwShader *sh = webgl_internal_sw_find_shader(c, id);
     if (!sh) {
         return;
     }
@@ -1312,17 +1747,17 @@ void webgl_bridge_shader_source(uint32_t handle, uint32_t id, WebGlBytesRo src) 
 }
 
 int32_t webgl_bridge_compile_shader(uint32_t handle, uint32_t id) {
-    BridgeCtx *c = lookup_ctx(handle);
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
     if (!c || id == 0) {
         return 0;
     }
-    if (is_angle_ctx(c)) {
+    if (webgl_internal_is_angle_ctx(c)) {
         c->gl.glCompileShader(id);
         WebGlInt ok = 0;
         c->gl.glGetShaderiv(id, WEBGL_GL_COMPILE_STATUS, &ok);
         return ok != 0 ? 1 : 0;
     }
-    SwShader *sh = sw_find_shader(c, id);
+    SwShader *sh = webgl_internal_sw_find_shader(c, id);
     if (!sh) {
         return 0;
     }
@@ -1343,11 +1778,11 @@ int32_t webgl_bridge_compile_shader(uint32_t handle, uint32_t id) {
 }
 
 int32_t webgl_bridge_get_shader_info_log(uint32_t handle, uint32_t id, WebGlBytesRw dst) {
-    BridgeCtx *c = lookup_ctx(handle);
-    if (!c || id == 0 || !bytes_rw_valid(dst)) {
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
+    if (!c || id == 0 || !webgl_internal_bytes_rw_valid(dst)) {
         return 0;
     }
-    if (is_angle_ctx(c)) {
+    if (webgl_internal_is_angle_ctx(c)) {
         if (dst.len == 0) {
             return 0;
         }
@@ -1355,59 +1790,64 @@ int32_t webgl_bridge_get_shader_info_log(uint32_t handle, uint32_t id, WebGlByte
         c->gl.glGetShaderInfoLog(id, (WebGlSizei)dst.len, &out_len, (char *)dst.data);
         return out_len > 0 ? out_len : 0;
     }
-    SwShader *sh = sw_find_shader(c, id);
+    SwShader *sh = webgl_internal_sw_find_shader(c, id);
     if (!sh) {
         return 0;
     }
-    return copy_log_to_slice(sh->info_log, dst);
+    return webgl_internal_copy_str_to_slice(sh->info_log, dst);
 }
 
 uint32_t webgl_bridge_create_program(uint32_t handle) {
-    BridgeCtx *c = lookup_ctx(handle);
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
     if (!c) {
         return 0;
     }
-    if (is_angle_ctx(c)) {
+    if (webgl_internal_is_angle_ctx(c)) {
         return c->gl.glCreateProgram();
     }
-    uint32_t id = c->next_sw_id++;
+    if (!c->sw_programs) {
+        return 0;
+    }
     for (uint32_t i = 0; i < WEBGL_MAX_SW_PROGRAMS; i++) {
         if (!c->sw_programs[i].active) {
             memset(&c->sw_programs[i], 0, sizeof(c->sw_programs[i]));
             c->sw_programs[i].active = 1;
-            c->sw_programs[i].id = id;
-            break;
+            c->sw_programs[i].id = c->next_sw_id++;
+            return c->sw_programs[i].id;
         }
     }
-    return id;
+    return 0;
 }
 
 void webgl_bridge_delete_program(uint32_t handle, uint32_t id) {
-    BridgeCtx *c = lookup_ctx(handle);
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
     if (!c || id == 0) {
         return;
     }
-    if (is_angle_ctx(c)) {
+    if (c->bound_program == id) {
+        c->bound_program = 0;
+    }
+    if (webgl_internal_is_angle_ctx(c)) {
         c->gl.glDeleteProgram(id);
         return;
     }
-    SwProgram *pr = sw_find_program(c, id);
+    SwProgram *pr = webgl_internal_sw_find_program(c, id);
     if (pr) {
         memset(pr, 0, sizeof(*pr));
     }
 }
 
 void webgl_bridge_attach_shader(uint32_t handle, uint32_t prog_id, uint32_t shader_id) {
-    BridgeCtx *c = lookup_ctx(handle);
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
     if (!c || prog_id == 0 || shader_id == 0) {
         return;
     }
-    if (is_angle_ctx(c)) {
+    if (webgl_internal_is_angle_ctx(c)) {
         c->gl.glAttachShader(prog_id, shader_id);
         return;
     }
-    SwProgram *pr = sw_find_program(c, prog_id);
-    SwShader *sh = sw_find_shader(c, shader_id);
+    SwProgram *pr = webgl_internal_sw_find_program(c, prog_id);
+    SwShader *sh = webgl_internal_sw_find_shader(c, shader_id);
     if (!pr || !sh) {
         return;
     }
@@ -1419,23 +1859,23 @@ void webgl_bridge_attach_shader(uint32_t handle, uint32_t prog_id, uint32_t shad
 }
 
 int32_t webgl_bridge_link_program(uint32_t handle, uint32_t prog_id) {
-    BridgeCtx *c = lookup_ctx(handle);
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
     if (!c || prog_id == 0) {
         return 0;
     }
-    if (is_angle_ctx(c)) {
+    if (webgl_internal_is_angle_ctx(c)) {
         c->gl.glLinkProgram(prog_id);
         WebGlInt ok = 0;
         c->gl.glGetProgramiv(prog_id, WEBGL_GL_LINK_STATUS, &ok);
         return ok != 0 ? 1 : 0;
     }
-    SwProgram *pr = sw_find_program(c, prog_id);
+    SwProgram *pr = webgl_internal_sw_find_program(c, prog_id);
     if (!pr) {
         return 0;
     }
     pr->linked = 1;
-    SwShader *vs = sw_find_shader(c, pr->vs_id);
-    SwShader *fs = sw_find_shader(c, pr->fs_id);
+    SwShader *vs = webgl_internal_sw_find_shader(c, pr->vs_id);
+    SwShader *fs = webgl_internal_sw_find_shader(c, pr->fs_id);
     if (!vs || !fs || !vs->compile_ok || !fs->compile_ok) {
         pr->link_ok = 0;
         strcpy(pr->info_log, "program requires compiled vertex and fragment shaders");
@@ -1447,11 +1887,11 @@ int32_t webgl_bridge_link_program(uint32_t handle, uint32_t prog_id) {
 }
 
 int32_t webgl_bridge_get_program_info_log(uint32_t handle, uint32_t prog_id, WebGlBytesRw dst) {
-    BridgeCtx *c = lookup_ctx(handle);
-    if (!c || prog_id == 0 || !bytes_rw_valid(dst)) {
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
+    if (!c || prog_id == 0 || !webgl_internal_bytes_rw_valid(dst)) {
         return 0;
     }
-    if (is_angle_ctx(c)) {
+    if (webgl_internal_is_angle_ctx(c)) {
         if (dst.len == 0) {
             return 0;
         }
@@ -1459,112 +1899,117 @@ int32_t webgl_bridge_get_program_info_log(uint32_t handle, uint32_t prog_id, Web
         c->gl.glGetProgramInfoLog(prog_id, (WebGlSizei)dst.len, &out_len, (char *)dst.data);
         return out_len > 0 ? out_len : 0;
     }
-    SwProgram *pr = sw_find_program(c, prog_id);
+    SwProgram *pr = webgl_internal_sw_find_program(c, prog_id);
     if (!pr) {
         return 0;
     }
-    return copy_log_to_slice(pr->info_log, dst);
+    return webgl_internal_copy_str_to_slice(pr->info_log, dst);
 }
 
 void webgl_bridge_use_program(uint32_t handle, uint32_t prog_id) {
-    BridgeCtx *c = lookup_ctx(handle);
-    if (!c || !is_angle_ctx(c)) {
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
+    if (!c) {
         return;
     }
-    c->gl.glUseProgram(prog_id);
+    c->bound_program = prog_id;
+    if (webgl_internal_is_angle_ctx(c)) {
+        c->gl.glUseProgram(prog_id);
+    }
 }
 
 int32_t webgl_bridge_get_attrib_location(uint32_t handle, uint32_t prog_id, WebGlBytesRo name) {
-    BridgeCtx *c = lookup_ctx(handle);
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
     char name_buf[WEBGL_MAX_NAME_BYTES];
-    if (!c || prog_id == 0 || name.len <= 0 || !copy_cstr_bounded(name, name_buf, sizeof(name_buf))) {
+    if (!c || prog_id == 0 || name.len <= 0 ||
+        !webgl_internal_copy_cstr_bounded(name, name_buf, sizeof(name_buf))) {
         return -1;
     }
-    if (is_angle_ctx(c)) {
+    if (webgl_internal_is_angle_ctx(c)) {
         return c->gl.glGetAttribLocation(prog_id, name_buf);
     }
-    SwProgram *pr = sw_find_program(c, prog_id);
+    SwProgram *pr = webgl_internal_sw_find_program(c, prog_id);
     if (!pr || !pr->link_ok) {
         return -1;
     }
-    SwShader *vs = sw_find_shader(c, pr->vs_id);
-    if (!vs || !source_contains_ident(vs->source, vs->source_len, name_buf, (size_t)name.len)) {
+    SwShader *vs = webgl_internal_sw_find_shader(c, pr->vs_id);
+    if (!vs || !webgl_internal_source_contains_ident(vs->source, vs->source_len, name_buf, (size_t)name.len)) {
         return -1;
     }
-    return sw_hash_location(name_buf, (size_t)name.len) & 15;
+    return webgl_internal_sw_hash_location(name_buf, (size_t)name.len) & 15;
 }
 
 int32_t webgl_bridge_get_uniform_location(uint32_t handle, uint32_t prog_id, WebGlBytesRo name) {
-    BridgeCtx *c = lookup_ctx(handle);
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
     char name_buf[WEBGL_MAX_NAME_BYTES];
-    if (!c || prog_id == 0 || name.len <= 0 || !copy_cstr_bounded(name, name_buf, sizeof(name_buf))) {
+    if (!c || prog_id == 0 || name.len <= 0 ||
+        !webgl_internal_copy_cstr_bounded(name, name_buf, sizeof(name_buf))) {
         return -1;
     }
-    if (is_angle_ctx(c)) {
+    if (webgl_internal_is_angle_ctx(c)) {
         return c->gl.glGetUniformLocation(prog_id, name_buf);
     }
-    SwProgram *pr = sw_find_program(c, prog_id);
+    SwProgram *pr = webgl_internal_sw_find_program(c, prog_id);
     if (!pr || !pr->link_ok) {
         return -1;
     }
-    SwShader *vs = sw_find_shader(c, pr->vs_id);
-    SwShader *fs = sw_find_shader(c, pr->fs_id);
+    SwShader *vs = webgl_internal_sw_find_shader(c, pr->vs_id);
+    SwShader *fs = webgl_internal_sw_find_shader(c, pr->fs_id);
     int found = 0;
-    if (vs && source_contains_ident(vs->source, vs->source_len, name_buf, (size_t)name.len)) {
+    if (vs && webgl_internal_source_contains_ident(vs->source, vs->source_len, name_buf, (size_t)name.len)) {
         found = 1;
     }
-    if (!found && fs && source_contains_ident(fs->source, fs->source_len, name_buf, (size_t)name.len)) {
+    if (!found && fs && webgl_internal_source_contains_ident(fs->source, fs->source_len, name_buf, (size_t)name.len)) {
         found = 1;
     }
-    return found ? sw_hash_location(name_buf, (size_t)name.len) : -1;
+    return found ? webgl_internal_sw_hash_location(name_buf, (size_t)name.len) : -1;
 }
 
 void webgl_bridge_uniform1i(uint32_t handle, int32_t loc, int32_t v0) {
-    BridgeCtx *c = lookup_ctx(handle);
-    if (!c || loc < 0 || !is_angle_ctx(c)) {
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
+    if (!c || loc < 0 || !webgl_internal_is_angle_ctx(c)) {
         return;
     }
     c->gl.glUniform1i(loc, v0);
 }
 
 void webgl_bridge_uniform1f(uint32_t handle, int32_t loc, float v0) {
-    BridgeCtx *c = lookup_ctx(handle);
-    if (!c || loc < 0 || !is_angle_ctx(c)) {
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
+    if (!c || loc < 0 || !webgl_internal_is_angle_ctx(c)) {
         return;
     }
     c->gl.glUniform1f(loc, v0);
 }
 
 void webgl_bridge_uniform2f(uint32_t handle, int32_t loc, float v0, float v1) {
-    BridgeCtx *c = lookup_ctx(handle);
-    if (!c || loc < 0 || !is_angle_ctx(c)) {
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
+    if (!c || loc < 0 || !webgl_internal_is_angle_ctx(c)) {
         return;
     }
     c->gl.glUniform2f(loc, v0, v1);
 }
 
 void webgl_bridge_uniform3f(uint32_t handle, int32_t loc, float v0, float v1, float v2) {
-    BridgeCtx *c = lookup_ctx(handle);
-    if (!c || loc < 0 || !is_angle_ctx(c)) {
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
+    if (!c || loc < 0 || !webgl_internal_is_angle_ctx(c)) {
         return;
     }
     c->gl.glUniform3f(loc, v0, v1, v2);
 }
 
 void webgl_bridge_uniform4f(uint32_t handle, int32_t loc, float v0, float v1, float v2, float v3) {
-    BridgeCtx *c = lookup_ctx(handle);
-    if (!c || loc < 0 || !is_angle_ctx(c)) {
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
+    if (!c || loc < 0 || !webgl_internal_is_angle_ctx(c)) {
         return;
     }
     c->gl.glUniform4f(loc, v0, v1, v2, v3);
 }
 
 void webgl_bridge_uniform_matrix4fv(uint32_t handle, int32_t loc, int32_t transpose, WebGlFloatsRo value) {
-    BridgeCtx *c = lookup_ctx(handle);
-    if (!c || loc < 0 || !floats_ro_valid(value) || value.len < 16 || (value.len % 16) != 0) {
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
+    if (!c || loc < 0 || !webgl_internal_floats_ro_valid(value) || value.len < 16 || (value.len % 16) != 0) {
         return;
     }
-    if (!is_angle_ctx(c)) {
+    if (!webgl_internal_is_angle_ctx(c)) {
         return;
     }
     WebGlSizei mat_count = (WebGlSizei)(value.len / 16);
@@ -1574,41 +2019,132 @@ void webgl_bridge_uniform_matrix4fv(uint32_t handle, int32_t loc, int32_t transp
 // ---- Textures & Samplers ---------------------------------------------------
 
 uint32_t webgl_bridge_create_texture(uint32_t handle) {
-    BridgeCtx *c = lookup_ctx(handle);
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
     if (!c) {
         return 0;
     }
-    if (is_angle_ctx(c)) {
+    if (webgl_internal_is_angle_ctx(c)) {
         WebGlUint id = 0;
         c->gl.glGenTextures(1, &id);
         return id;
     }
-    return c->next_sw_id++;
+    if (!c->sw_textures) {
+        return 0;
+    }
+    for (uint32_t i = 0; i < WEBGL_MAX_SW_TEXTURES; i++) {
+        if (!c->sw_textures[i].active) {
+            SwTexture *t = &c->sw_textures[i];
+            memset(t, 0, sizeof(*t));
+            t->active = 1;
+            t->id = c->next_sw_id++;
+            t->depth = 1u;
+            t->internal_format = WEBGL_GL_RGBA;
+            t->min_filter = WEBGL_GL_NEAREST_MIPMAP_LINEAR;
+            t->mag_filter = WEBGL_GL_LINEAR;
+            t->wrap_s = WEBGL_GL_REPEAT;
+            t->wrap_t = WEBGL_GL_REPEAT;
+            t->wrap_r = WEBGL_GL_REPEAT;
+            t->max_level = 1000;
+            t->min_lod = -1000.0f;
+            t->max_lod = 1000.0f;
+            t->compare_mode = (int32_t)WEBGL_GL_NONE;
+            t->compare_func = WEBGL_GL_LEQUAL;
+            return t->id;
+        }
+    }
+    return 0;
+}
+
+static void sw_detach_fbo_object(BridgeCtx *c, uint32_t obj_id, int is_rbo) {
+    if (!c->sw_fbos || obj_id == 0) {
+        return;
+    }
+    for (uint32_t i = 0; i < WEBGL_MAX_SW_FBOS; i++) {
+        SwFbo *fb = &c->sw_fbos[i];
+        if (!fb->active) {
+            continue;
+        }
+        for (uint32_t a = 0; a < 16u; a++) {
+            if (fb->color_attachments[a] == obj_id && fb->color_is_rbo[a] == is_rbo) {
+                fb->color_attachments[a] = 0;
+                fb->color_is_rbo[a] = 0;
+            }
+        }
+        if (fb->depth_att == obj_id && fb->depth_is_rbo == is_rbo) {
+            fb->depth_att = 0;
+            fb->depth_is_rbo = 0;
+        }
+        if (fb->stencil_att == obj_id && fb->stencil_is_rbo == is_rbo) {
+            fb->stencil_att = 0;
+            fb->stencil_is_rbo = 0;
+        }
+        if (fb->depth_stencil_att == obj_id && fb->depth_stencil_is_rbo == is_rbo) {
+            fb->depth_stencil_att = 0;
+            fb->depth_stencil_is_rbo = 0;
+        }
+    }
 }
 
 void webgl_bridge_delete_texture(uint32_t handle, uint32_t id) {
-    BridgeCtx *c = lookup_ctx(handle);
-    if (!c || id == 0 || !is_angle_ctx(c)) {
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
+    if (!c || id == 0) {
         return;
     }
-    WebGlUint tid = id;
-    c->gl.glDeleteTextures(1, &tid);
+    for (uint32_t i = 0; i < 32u; i++) {
+        if (c->bound_tex_2d[i] == id) { c->bound_tex_2d[i] = 0; }
+        if (c->bound_tex_cube[i] == id) { c->bound_tex_cube[i] = 0; }
+        if (c->bound_tex_3d[i] == id) { c->bound_tex_3d[i] = 0; }
+        if (c->bound_tex_2d_array[i] == id) { c->bound_tex_2d_array[i] = 0; }
+    }
+    if (webgl_internal_is_angle_ctx(c)) {
+        WebGlUint tid = id;
+        c->gl.glDeleteTextures(1, &tid);
+        return;
+    }
+    sw_detach_fbo_object(c, id, 0);
+    SwTexture *t = webgl_internal_sw_find_texture(c, id);
+    if (t) {
+        free(t->rgba);
+        memset(t, 0, sizeof(*t));
+    }
 }
 
 void webgl_bridge_active_texture(uint32_t handle, uint32_t unit_enum) {
-    BridgeCtx *c = lookup_ctx(handle);
-    if (!c || !is_angle_ctx(c)) {
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
+    if (!c) {
         return;
     }
-    c->gl.glActiveTexture(unit_enum);
+    if (unit_enum >= WEBGL_GL_TEXTURE0 && unit_enum < WEBGL_GL_TEXTURE0 + 32u) {
+        c->active_tex_unit = unit_enum - WEBGL_GL_TEXTURE0;
+    }
+    if (webgl_internal_is_angle_ctx(c)) {
+        c->gl.glActiveTexture(unit_enum);
+    }
 }
 
 void webgl_bridge_bind_texture(uint32_t handle, uint32_t target, uint32_t id) {
-    BridgeCtx *c = lookup_ctx(handle);
-    if (!c || !is_angle_ctx(c)) {
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
+    if (!c) {
         return;
     }
-    c->gl.glBindTexture(target, id);
+    uint32_t u = c->active_tex_unit < 32u ? c->active_tex_unit : 0u;
+    if (target == WEBGL_GL_TEXTURE_2D) {
+        c->bound_tex_2d[u] = id;
+    } else if (target == WEBGL_GL_TEXTURE_CUBE_MAP) {
+        c->bound_tex_cube[u] = id;
+    } else if (target == WEBGL_GL_TEXTURE_3D) {
+        c->bound_tex_3d[u] = id;
+    } else if (target == WEBGL_GL_TEXTURE_2D_ARRAY) {
+        c->bound_tex_2d_array[u] = id;
+    }
+    if (webgl_internal_is_angle_ctx(c)) {
+        c->gl.glBindTexture(target, id);
+        return;
+    }
+    SwTexture *t = webgl_internal_sw_find_texture(c, id);
+    if (t && t->target == 0) {
+        t->target = target;
+    }
 }
 
 void webgl_bridge_tex_image_2d(
@@ -1623,12 +2159,61 @@ void webgl_bridge_tex_image_2d(
     uint32_t     pixel_type,
     WebGlBytesRo pixels
 ) {
-    BridgeCtx *c = lookup_ctx(handle);
-    if (!c || !bytes_ro_valid(pixels) || !is_angle_ctx(c)) {
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
+    if (!c || !webgl_internal_bytes_ro_valid(pixels)) {
         return;
     }
-    const void *ptr = pixels.len > 0 ? (const void *)pixels.data : NULL;
-    c->gl.glTexImage2D(target, level, (WebGlInt)internal_format, width, height, border, format, pixel_type, ptr);
+    if (webgl_internal_is_angle_ctx(c)) {
+        if (pixels.len > 0 || width <= 0 || height <= 0 || c->bound_pixel_unpack_buf != 0) {
+            const void *ptr = pixels.len > 0 ? (const void *)pixels.data : NULL;
+            c->gl.glTexImage2D(target, level, (WebGlInt)internal_format, width, height, border, format, pixel_type, ptr);
+            return;
+        }
+        // WebGL security spec: zero-initialize texture memory when pixels is empty/null.
+        size_t bpp = webgl_internal_tex_bpp(format, pixel_type);
+        size_t align = (c->unpack_alignment > 0) ? (size_t)c->unpack_alignment : 4u;
+        uint64_t row_raw = (uint64_t)(uint32_t)width * (uint64_t)(bpp > 0 ? bpp : 4u);
+        uint64_t row_stride = ((row_raw + align - 1u) / align) * align;
+        uint64_t total = row_stride * (uint64_t)(uint32_t)height;
+        uint8_t *zeros = (total > 0 && total <= WEBGL_MAX_FB_BYTES) ? (uint8_t *)calloc(1, (size_t)total) : NULL;
+        int reset_unpack = (c->backend_kind == WEBGL_ACTIVE_ANGLE_GLES3) &&
+            (c->unpack_row_length != 0 || c->unpack_skip_pixels != 0 || c->unpack_skip_rows != 0);
+        if (reset_unpack) {
+            c->gl.glPixelStorei(WEBGL_GL_UNPACK_ROW_LENGTH, 0);
+            c->gl.glPixelStorei(WEBGL_GL_UNPACK_SKIP_PIXELS, 0);
+            c->gl.glPixelStorei(WEBGL_GL_UNPACK_SKIP_ROWS, 0);
+        }
+        c->gl.glTexImage2D(target, level, (WebGlInt)internal_format, width, height, border, format, pixel_type, zeros);
+        if (reset_unpack) {
+            c->gl.glPixelStorei(WEBGL_GL_UNPACK_ROW_LENGTH, c->unpack_row_length);
+            c->gl.glPixelStorei(WEBGL_GL_UNPACK_SKIP_PIXELS, c->unpack_skip_pixels);
+            c->gl.glPixelStorei(WEBGL_GL_UNPACK_SKIP_ROWS, c->unpack_skip_rows);
+        }
+        free(zeros);
+        return;
+    }
+    SwTexture *t = webgl_internal_sw_bound_texture(c, target);
+    if (!t || level != 0 || width < 0 || height < 0) {
+        return;
+    }
+    t->width = (uint32_t)width;
+    t->height = (uint32_t)height;
+    t->internal_format = internal_format;
+    free(t->rgba);
+    t->rgba = NULL;
+    t->rgba_bytes = 0;
+    if (format == WEBGL_GL_RGBA && pixel_type == WEBGL_GL_UNSIGNED_BYTE && width > 0 && height > 0) {
+        size_t rb = 0;
+        if (webgl_internal_calc_rgba_bytes((uint32_t)width, (uint32_t)height, &rb)) {
+            t->rgba = (uint8_t *)calloc(1, rb);
+            if (t->rgba) {
+                t->rgba_bytes = rb;
+                if (pixels.len > 0 && (size_t)pixels.len >= rb) {
+                    memcpy(t->rgba, pixels.data, rb);
+                }
+            }
+        }
+    }
 }
 
 void webgl_bridge_tex_sub_image_2d(
@@ -1643,102 +2228,204 @@ void webgl_bridge_tex_sub_image_2d(
     uint32_t     pixel_type,
     WebGlBytesRo pixels
 ) {
-    BridgeCtx *c = lookup_ctx(handle);
-    if (!c || !bytes_ro_valid(pixels) || pixels.len == 0 || !is_angle_ctx(c)) {
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
+    if (!c || !webgl_internal_bytes_ro_valid(pixels) || pixels.len == 0) {
         return;
     }
-    c->gl.glTexSubImage2D(target, level, xoffset, yoffset, width, height, format, pixel_type, pixels.data);
+    if (webgl_internal_is_angle_ctx(c)) {
+        c->gl.glTexSubImage2D(target, level, xoffset, yoffset, width, height, format, pixel_type, pixels.data);
+        return;
+    }
+    SwTexture *t = webgl_internal_sw_bound_texture(c, target);
+    if (!t || !t->rgba || level != 0 || format != WEBGL_GL_RGBA || pixel_type != WEBGL_GL_UNSIGNED_BYTE) {
+        return;
+    }
+    if (xoffset < 0 || yoffset < 0 || width <= 0 || height <= 0) {
+        return;
+    }
+    if ((uint64_t)xoffset + (uint64_t)width > t->width || (uint64_t)yoffset + (uint64_t)height > t->height) {
+        return;
+    }
+    size_t row_bytes = (size_t)width * 4u;
+    if ((uint64_t)pixels.len < (uint64_t)row_bytes * (uint64_t)height) {
+        return;
+    }
+    for (int32_t row = 0; row < height; row++) {
+        size_t dst_off = ((size_t)(yoffset + row) * (size_t)t->width + (size_t)xoffset) * 4u;
+        size_t src_off = (size_t)row * row_bytes;
+        memcpy(t->rgba + dst_off, pixels.data + src_off, row_bytes);
+    }
 }
 
 void webgl_bridge_tex_parameteri(uint32_t handle, uint32_t target, uint32_t pname, int32_t param) {
-    BridgeCtx *c = lookup_ctx(handle);
-    if (!c || !is_angle_ctx(c)) {
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
+    if (!c) {
         return;
     }
-    c->gl.glTexParameteri(target, pname, param);
+    if (webgl_internal_is_angle_ctx(c)) {
+        c->gl.glTexParameteri(target, pname, param);
+        return;
+    }
+    SwTexture *t = webgl_internal_sw_bound_texture(c, target);
+    if (!t) {
+        return;
+    }
+    if (pname == WEBGL_GL_TEXTURE_MIN_FILTER) { t->min_filter = param; }
+    else if (pname == WEBGL_GL_TEXTURE_MAG_FILTER) { t->mag_filter = param; }
+    else if (pname == WEBGL_GL_TEXTURE_WRAP_S) { t->wrap_s = param; }
+    else if (pname == WEBGL_GL_TEXTURE_WRAP_T) { t->wrap_t = param; }
+    else if (pname == WEBGL_GL_TEXTURE_WRAP_R) { t->wrap_r = param; }
+    else if (pname == WEBGL_GL_TEXTURE_BASE_LEVEL) { t->base_level = param; }
+    else if (pname == WEBGL_GL_TEXTURE_MAX_LEVEL) { t->max_level = param; }
+    else if (pname == WEBGL_GL_TEXTURE_COMPARE_MODE) { t->compare_mode = param; }
+    else if (pname == WEBGL_GL_TEXTURE_COMPARE_FUNC) { t->compare_func = param; }
 }
 
 void webgl_bridge_generate_mipmap(uint32_t handle, uint32_t target) {
-    BridgeCtx *c = lookup_ctx(handle);
-    if (!c || !is_angle_ctx(c)) {
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
+    if (!c || !webgl_internal_is_angle_ctx(c)) {
         return;
     }
     c->gl.glGenerateMipmap(target);
 }
 
 uint32_t webgl_bridge_create_sampler(uint32_t handle) {
-    BridgeCtx *c = lookup_ctx(handle);
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
     if (!c) {
         return 0;
     }
-    if (is_angle_ctx(c) && c->gl.glGenSamplers) {
+    if (webgl_internal_is_angle_ctx(c) && c->gl.glGenSamplers) {
         WebGlUint id = 0;
         c->gl.glGenSamplers(1, &id);
         return id;
     }
-    return c->next_sw_id++;
+    if (!c->sw_samplers) {
+        return c->next_sw_id++;
+    }
+    for (uint32_t i = 0; i < WEBGL_MAX_SW_SAMPLERS; i++) {
+        if (!c->sw_samplers[i].active) {
+            SwSampler *s = &c->sw_samplers[i];
+            memset(s, 0, sizeof(*s));
+            s->active = 1;
+            s->id = c->next_sw_id++;
+            s->min_filter = WEBGL_GL_NEAREST_MIPMAP_LINEAR;
+            s->mag_filter = WEBGL_GL_LINEAR;
+            s->wrap_s = WEBGL_GL_REPEAT;
+            s->wrap_t = WEBGL_GL_REPEAT;
+            s->wrap_r = WEBGL_GL_REPEAT;
+            s->min_lod = -1000.0f;
+            s->max_lod = 1000.0f;
+            s->compare_mode = (int32_t)WEBGL_GL_NONE;
+            s->compare_func = WEBGL_GL_LEQUAL;
+            return s->id;
+        }
+    }
+    return 0;
 }
 
 void webgl_bridge_delete_sampler(uint32_t handle, uint32_t id) {
-    BridgeCtx *c = lookup_ctx(handle);
-    if (!c || id == 0 || !is_angle_ctx(c) || !c->gl.glDeleteSamplers) {
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
+    if (!c || id == 0) {
         return;
     }
-    WebGlUint sid = id;
-    c->gl.glDeleteSamplers(1, &sid);
+    for (uint32_t i = 0; i < 32u; i++) {
+        if (c->bound_samplers[i] == id) { c->bound_samplers[i] = 0; }
+    }
+    if (webgl_internal_is_angle_ctx(c)) {
+        if (c->gl.glDeleteSamplers) {
+            WebGlUint sid = id;
+            c->gl.glDeleteSamplers(1, &sid);
+        }
+        return;
+    }
+    SwSampler *s = webgl_internal_sw_find_sampler(c, id);
+    if (s) {
+        memset(s, 0, sizeof(*s));
+    }
 }
 
 void webgl_bridge_bind_sampler(uint32_t handle, uint32_t unit, uint32_t id) {
-    BridgeCtx *c = lookup_ctx(handle);
-    if (!c || !is_angle_ctx(c) || !c->gl.glBindSampler) {
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
+    if (!c) {
         return;
     }
-    c->gl.glBindSampler(unit, id);
+    if (unit < 32u) {
+        c->bound_samplers[unit] = id;
+    }
+    if (webgl_internal_is_angle_ctx(c) && c->gl.glBindSampler) {
+        c->gl.glBindSampler(unit, id);
+    }
 }
 
 // ---- VAOs & Vertex Attributes ----------------------------------------------
 
 uint32_t webgl_bridge_create_vertex_array(uint32_t handle) {
-    BridgeCtx *c = lookup_ctx(handle);
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
     if (!c) {
         return 0;
     }
-    if (is_angle_ctx(c) && c->gl.glGenVertexArrays) {
+    if (webgl_internal_is_angle_ctx(c) && c->gl.glGenVertexArrays) {
         WebGlUint id = 0;
         c->gl.glGenVertexArrays(1, &id);
         return id;
     }
-    return c->next_sw_id++;
+    if (!c->sw_vaos) {
+        return c->next_sw_id++;
+    }
+    for (uint32_t i = 0; i < WEBGL_MAX_SW_VAOS; i++) {
+        if (!c->sw_vaos[i].active) {
+            memset(&c->sw_vaos[i], 0, sizeof(c->sw_vaos[i]));
+            c->sw_vaos[i].active = 1;
+            c->sw_vaos[i].id = c->next_sw_id++;
+            return c->sw_vaos[i].id;
+        }
+    }
+    return 0;
 }
 
 void webgl_bridge_delete_vertex_array(uint32_t handle, uint32_t id) {
-    BridgeCtx *c = lookup_ctx(handle);
-    if (!c || id == 0 || !is_angle_ctx(c) || !c->gl.glDeleteVertexArrays) {
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
+    if (!c || id == 0) {
         return;
     }
-    WebGlUint vid = id;
-    c->gl.glDeleteVertexArrays(1, &vid);
+    if (c->bound_vao == id) {
+        c->bound_vao = 0;
+    }
+    if (webgl_internal_is_angle_ctx(c)) {
+        if (c->gl.glDeleteVertexArrays) {
+            WebGlUint vid = id;
+            c->gl.glDeleteVertexArrays(1, &vid);
+        }
+        return;
+    }
+    SwVao *v = webgl_internal_sw_find_vao(c, id);
+    if (v) {
+        memset(v, 0, sizeof(*v));
+    }
 }
 
 void webgl_bridge_bind_vertex_array(uint32_t handle, uint32_t id) {
-    BridgeCtx *c = lookup_ctx(handle);
-    if (!c || !is_angle_ctx(c) || !c->gl.glBindVertexArray) {
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
+    if (!c) {
         return;
     }
-    c->gl.glBindVertexArray(id);
+    c->bound_vao = id;
+    if (webgl_internal_is_angle_ctx(c) && c->gl.glBindVertexArray) {
+        c->gl.glBindVertexArray(id);
+    }
 }
 
 void webgl_bridge_enable_vertex_attrib_array(uint32_t handle, uint32_t index) {
-    BridgeCtx *c = lookup_ctx(handle);
-    if (!c || !is_angle_ctx(c)) {
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
+    if (!c || !webgl_internal_is_angle_ctx(c)) {
         return;
     }
     c->gl.glEnableVertexAttribArray(index);
 }
 
 void webgl_bridge_disable_vertex_attrib_array(uint32_t handle, uint32_t index) {
-    BridgeCtx *c = lookup_ctx(handle);
-    if (!c || !is_angle_ctx(c)) {
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
+    if (!c || !webgl_internal_is_angle_ctx(c)) {
         return;
     }
     c->gl.glDisableVertexAttribArray(index);
@@ -1753,8 +2440,8 @@ void webgl_bridge_vertex_attrib_pointer(
     int32_t  stride,
     uint64_t offset
 ) {
-    BridgeCtx *c = lookup_ctx(handle);
-    if (!c || !is_angle_ctx(c)) {
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
+    if (!c || !webgl_internal_is_angle_ctx(c)) {
         return;
     }
     const void *ptr = (const void *)(uintptr_t)offset;
@@ -1764,55 +2451,67 @@ void webgl_bridge_vertex_attrib_pointer(
 // ---- Framebuffers & Renderbuffers ------------------------------------------
 
 uint32_t webgl_bridge_create_framebuffer(uint32_t handle) {
-    BridgeCtx *c = lookup_ctx(handle);
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
     if (!c) {
         return 0;
     }
-    if (is_angle_ctx(c)) {
+    if (webgl_internal_is_angle_ctx(c)) {
         WebGlUint id = 0;
         c->gl.glGenFramebuffers(1, &id);
         return id;
     }
-    uint32_t id = c->next_sw_id++;
+    if (!c->sw_fbos) {
+        return 0;
+    }
     for (uint32_t i = 0; i < WEBGL_MAX_SW_FBOS; i++) {
         if (!c->sw_fbos[i].active) {
-            memset(&c->sw_fbos[i], 0, sizeof(c->sw_fbos[i]));
-            c->sw_fbos[i].active = 1;
-            c->sw_fbos[i].id = id;
-            break;
+            SwFbo *fb = &c->sw_fbos[i];
+            memset(fb, 0, sizeof(*fb));
+            fb->active = 1;
+            fb->id = c->next_sw_id++;
+            fb->draw_buffers[0] = WEBGL_GL_COLOR_ATTACHMENT0;
+            fb->read_buffer = WEBGL_GL_COLOR_ATTACHMENT0;
+            return fb->id;
         }
     }
-    return id;
+    return 0;
 }
 
 void webgl_bridge_delete_framebuffer(uint32_t handle, uint32_t id) {
-    BridgeCtx *c = lookup_ctx(handle);
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
     if (!c || id == 0) {
         return;
     }
-    if (is_angle_ctx(c)) {
+    if (c->bound_draw_fbo == id) { c->bound_draw_fbo = 0; }
+    if (c->bound_read_fbo == id) { c->bound_read_fbo = 0; }
+    if (webgl_internal_is_angle_ctx(c)) {
         WebGlUint fid = id;
         c->gl.glDeleteFramebuffers(1, &fid);
         return;
     }
-    SwFbo *fb = sw_find_fbo(c, id);
+    SwFbo *fb = webgl_internal_sw_find_fbo(c, id);
     if (fb) {
         memset(fb, 0, sizeof(*fb));
     }
 }
 
 void webgl_bridge_bind_framebuffer(uint32_t handle, uint32_t target, uint32_t id) {
-    BridgeCtx *c = lookup_ctx(handle);
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
     if (!c) {
         return;
     }
-    if (is_angle_ctx(c)) {
-        WebGlUint real_id = (id == 0) ? c->default_fbo : id;
-        c->gl.glBindFramebuffer(target, real_id);
-        return;
-    }
-    if (target == WEBGL_GL_FRAMEBUFFER || target == WEBGL_GL_DRAW_FRAMEBUFFER) {
+    if (target == WEBGL_GL_FRAMEBUFFER) {
         c->bound_draw_fbo = id;
+        c->bound_read_fbo = id;
+    } else if (target == WEBGL_GL_DRAW_FRAMEBUFFER) {
+        c->bound_draw_fbo = id;
+    } else if (target == WEBGL_GL_READ_FRAMEBUFFER) {
+        c->bound_read_fbo = id;
+    }
+    if (webgl_internal_is_angle_ctx(c)) {
+        WebGlUint real_id = (id == 0) ? c->default_fbo : id;
+        WebGlEnum real_target = (c->backend_kind == WEBGL_ACTIVE_ANGLE_GLES2) ? WEBGL_GL_FRAMEBUFFER : target;
+        c->gl.glBindFramebuffer(real_target, real_id);
     }
 }
 
@@ -1824,17 +2523,33 @@ void webgl_bridge_framebuffer_texture_2d(
     uint32_t tex_id,
     int32_t  level
 ) {
-    BridgeCtx *c = lookup_ctx(handle);
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
     if (!c) {
         return;
     }
-    if (is_angle_ctx(c)) {
-        c->gl.glFramebufferTexture2D(target, attachment, tex_target, tex_id, level);
+    if (webgl_internal_is_angle_ctx(c)) {
+        WebGlEnum real_target = (c->backend_kind == WEBGL_ACTIVE_ANGLE_GLES2) ? WEBGL_GL_FRAMEBUFFER : target;
+        c->gl.glFramebufferTexture2D(real_target, attachment, tex_target, tex_id, level);
         return;
     }
-    SwFbo *fb = sw_find_fbo(c, c->bound_draw_fbo);
-    if (fb && attachment == WEBGL_GL_COLOR_ATTACHMENT0) {
-        fb->color_tex = tex_id;
+    uint32_t fbo_id = (target == WEBGL_GL_READ_FRAMEBUFFER) ? c->bound_read_fbo : c->bound_draw_fbo;
+    SwFbo *fb = webgl_internal_sw_find_fbo(c, fbo_id);
+    if (!fb) {
+        return;
+    }
+    if (attachment >= WEBGL_GL_COLOR_ATTACHMENT0 && attachment <= WEBGL_GL_COLOR_ATTACHMENT15) {
+        uint32_t ci = attachment - WEBGL_GL_COLOR_ATTACHMENT0;
+        fb->color_attachments[ci] = tex_id;
+        fb->color_is_rbo[ci] = 0;
+    } else if (attachment == WEBGL_GL_DEPTH_ATTACHMENT) {
+        fb->depth_att = tex_id;
+        fb->depth_is_rbo = 0;
+    } else if (attachment == WEBGL_GL_STENCIL_ATTACHMENT) {
+        fb->stencil_att = tex_id;
+        fb->stencil_is_rbo = 0;
+    } else if (attachment == WEBGL_GL_DEPTH_STENCIL_ATTACHMENT) {
+        fb->depth_stencil_att = tex_id;
+        fb->depth_stencil_is_rbo = 0;
     }
 }
 
@@ -1845,66 +2560,115 @@ void webgl_bridge_framebuffer_renderbuffer(
     uint32_t rbo_target,
     uint32_t rbo_id
 ) {
-    BridgeCtx *c = lookup_ctx(handle);
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
     if (!c) {
         return;
     }
-    if (is_angle_ctx(c)) {
-        c->gl.glFramebufferRenderbuffer(target, attachment, rbo_target, rbo_id);
+    if (webgl_internal_is_angle_ctx(c)) {
+        WebGlEnum real_target = (c->backend_kind == WEBGL_ACTIVE_ANGLE_GLES2) ? WEBGL_GL_FRAMEBUFFER : target;
+        c->gl.glFramebufferRenderbuffer(real_target, attachment, rbo_target, rbo_id);
         return;
     }
-    SwFbo *fb = sw_find_fbo(c, c->bound_draw_fbo);
-    if (fb && attachment == WEBGL_GL_DEPTH_ATTACHMENT) {
-        fb->depth_rbo = rbo_id;
+    uint32_t fbo_id = (target == WEBGL_GL_READ_FRAMEBUFFER) ? c->bound_read_fbo : c->bound_draw_fbo;
+    SwFbo *fb = webgl_internal_sw_find_fbo(c, fbo_id);
+    if (!fb) {
+        return;
+    }
+    if (attachment >= WEBGL_GL_COLOR_ATTACHMENT0 && attachment <= WEBGL_GL_COLOR_ATTACHMENT15) {
+        uint32_t ci = attachment - WEBGL_GL_COLOR_ATTACHMENT0;
+        fb->color_attachments[ci] = rbo_id;
+        fb->color_is_rbo[ci] = 1;
+    } else if (attachment == WEBGL_GL_DEPTH_ATTACHMENT) {
+        fb->depth_att = rbo_id;
+        fb->depth_is_rbo = 1;
+    } else if (attachment == WEBGL_GL_STENCIL_ATTACHMENT) {
+        fb->stencil_att = rbo_id;
+        fb->stencil_is_rbo = 1;
+    } else if (attachment == WEBGL_GL_DEPTH_STENCIL_ATTACHMENT) {
+        fb->depth_stencil_att = rbo_id;
+        fb->depth_stencil_is_rbo = 1;
     }
 }
 
 uint32_t webgl_bridge_check_framebuffer_status(uint32_t handle, uint32_t target) {
-    BridgeCtx *c = lookup_ctx(handle);
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
     if (!c) {
         return 0;
     }
-    if (is_angle_ctx(c)) {
-        return c->gl.glCheckFramebufferStatus(target);
+    if (webgl_internal_is_angle_ctx(c)) {
+        WebGlEnum real_target = (c->backend_kind == WEBGL_ACTIVE_ANGLE_GLES2) ? WEBGL_GL_FRAMEBUFFER : target;
+        return c->gl.glCheckFramebufferStatus(real_target);
     }
-    if (c->bound_draw_fbo == 0) {
+    uint32_t fbo_id = (target == WEBGL_GL_READ_FRAMEBUFFER) ? c->bound_read_fbo : c->bound_draw_fbo;
+    if (fbo_id == 0) {
         return WEBGL_GL_FRAMEBUFFER_COMPLETE;
     }
-    SwFbo *fb = sw_find_fbo(c, c->bound_draw_fbo);
-    if (!fb || (fb->color_tex == 0 && fb->depth_rbo == 0)) {
+    SwFbo *fb = webgl_internal_sw_find_fbo(c, fbo_id);
+    if (!fb) {
         return WEBGL_GL_FRAMEBUFFER_INCOMPLETE_MISSING;
     }
-    return WEBGL_GL_FRAMEBUFFER_COMPLETE;
+    int has_any = (fb->depth_att != 0 || fb->stencil_att != 0 || fb->depth_stencil_att != 0);
+    for (uint32_t i = 0; i < 16u && !has_any; i++) {
+        if (fb->color_attachments[i] != 0) {
+            has_any = 1;
+        }
+    }
+    return has_any ? WEBGL_GL_FRAMEBUFFER_COMPLETE : WEBGL_GL_FRAMEBUFFER_INCOMPLETE_MISSING;
 }
 
 uint32_t webgl_bridge_create_renderbuffer(uint32_t handle) {
-    BridgeCtx *c = lookup_ctx(handle);
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
     if (!c) {
         return 0;
     }
-    if (is_angle_ctx(c)) {
+    if (webgl_internal_is_angle_ctx(c)) {
         WebGlUint id = 0;
         c->gl.glGenRenderbuffers(1, &id);
         return id;
     }
-    return c->next_sw_id++;
+    if (!c->sw_rbos) {
+        return 0;
+    }
+    for (uint32_t i = 0; i < WEBGL_MAX_SW_RBOS; i++) {
+        if (!c->sw_rbos[i].active) {
+            memset(&c->sw_rbos[i], 0, sizeof(c->sw_rbos[i]));
+            c->sw_rbos[i].active = 1;
+            c->sw_rbos[i].id = c->next_sw_id++;
+            return c->sw_rbos[i].id;
+        }
+    }
+    return 0;
 }
 
 void webgl_bridge_delete_renderbuffer(uint32_t handle, uint32_t id) {
-    BridgeCtx *c = lookup_ctx(handle);
-    if (!c || id == 0 || !is_angle_ctx(c)) {
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
+    if (!c || id == 0) {
         return;
     }
-    WebGlUint rid = id;
-    c->gl.glDeleteRenderbuffers(1, &rid);
+    if (c->bound_rbo == id) {
+        c->bound_rbo = 0;
+    }
+    if (webgl_internal_is_angle_ctx(c)) {
+        WebGlUint rid = id;
+        c->gl.glDeleteRenderbuffers(1, &rid);
+        return;
+    }
+    sw_detach_fbo_object(c, id, 1);
+    SwRbo *r = webgl_internal_sw_find_rbo(c, id);
+    if (r) {
+        memset(r, 0, sizeof(*r));
+    }
 }
 
 void webgl_bridge_bind_renderbuffer(uint32_t handle, uint32_t target, uint32_t id) {
-    BridgeCtx *c = lookup_ctx(handle);
-    if (!c || !is_angle_ctx(c)) {
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
+    if (!c) {
         return;
     }
-    c->gl.glBindRenderbuffer(target, id);
+    c->bound_rbo = id;
+    if (webgl_internal_is_angle_ctx(c)) {
+        c->gl.glBindRenderbuffer(target, id);
+    }
 }
 
 void webgl_bridge_renderbuffer_storage(
@@ -1914,25 +2678,41 @@ void webgl_bridge_renderbuffer_storage(
     int32_t  width,
     int32_t  height
 ) {
-    BridgeCtx *c = lookup_ctx(handle);
-    if (!c || !is_angle_ctx(c)) {
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
+    if (!c) {
         return;
     }
-    c->gl.glRenderbufferStorage(target, internal_format, width, height);
+    if (webgl_internal_is_angle_ctx(c)) {
+        c->gl.glRenderbufferStorage(target, internal_format, width, height);
+        return;
+    }
+    SwRbo *r = webgl_internal_sw_find_rbo(c, c->bound_rbo);
+    if (r && width >= 0 && height >= 0) {
+        r->internal_format = internal_format;
+        r->width = (uint32_t)width;
+        r->height = (uint32_t)height;
+        r->samples = 0;
+    }
 }
 
 // ---- State, Clear, Draw & Offscreen RGBA Readback --------------------------
 
 void webgl_bridge_viewport(uint32_t handle, int32_t x, int32_t y, int32_t w, int32_t h) {
-    BridgeCtx *c = lookup_ctx(handle);
-    if (!c || !is_angle_ctx(c)) {
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
+    if (!c) {
         return;
     }
-    c->gl.glViewport(x, y, w, h);
+    c->viewport_x = x;
+    c->viewport_y = y;
+    c->viewport_w = w;
+    c->viewport_h = h;
+    if (webgl_internal_is_angle_ctx(c)) {
+        c->gl.glViewport(x, y, w, h);
+    }
 }
 
 void webgl_bridge_scissor(uint32_t handle, int32_t x, int32_t y, int32_t w, int32_t h) {
-    BridgeCtx *c = lookup_ctx(handle);
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
     if (!c) {
         return;
     }
@@ -1940,13 +2720,13 @@ void webgl_bridge_scissor(uint32_t handle, int32_t x, int32_t y, int32_t w, int3
     c->scissor_y = y;
     c->scissor_w = w;
     c->scissor_h = h;
-    if (is_angle_ctx(c)) {
+    if (webgl_internal_is_angle_ctx(c)) {
         c->gl.glScissor(x, y, w, h);
     }
 }
 
 void webgl_bridge_clear_color(uint32_t handle, float r, float g, float b, float a) {
-    BridgeCtx *c = lookup_ctx(handle);
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
     if (!c) {
         return;
     }
@@ -1954,143 +2734,169 @@ void webgl_bridge_clear_color(uint32_t handle, float r, float g, float b, float 
     c->clear_g = g;
     c->clear_b = b;
     c->clear_a = a;
-    if (is_angle_ctx(c)) {
+    if (webgl_internal_is_angle_ctx(c)) {
         c->gl.glClearColor(r, g, b, a);
     }
 }
 
 void webgl_bridge_clear_depth(uint32_t handle, float depth) {
-    BridgeCtx *c = lookup_ctx(handle);
-    if (!c || !is_angle_ctx(c)) {
-        return;
-    }
-    c->gl.glClearDepthf(depth);
-}
-
-void webgl_bridge_clear_stencil(uint32_t handle, int32_t s) {
-    BridgeCtx *c = lookup_ctx(handle);
-    if (!c || !is_angle_ctx(c)) {
-        return;
-    }
-    c->gl.glClearStencil(s);
-}
-
-void webgl_bridge_clear(uint32_t handle, uint32_t mask) {
-    BridgeCtx *c = lookup_ctx(handle);
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
     if (!c) {
         return;
     }
-    if (is_angle_ctx(c)) {
-        c->gl.glClear(mask);
-        return;
+    c->clear_depth = depth;
+    if (webgl_internal_is_angle_ctx(c)) {
+        c->gl.glClearDepthf(depth);
     }
-    if ((mask & WEBGL_GL_COLOR_BUFFER_BIT) == 0 || !c->sw_rgba || c->bound_draw_fbo != 0) {
-        return;
-    }
+}
 
+void webgl_bridge_clear_stencil(uint32_t handle, int32_t s) {
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
+    if (!c) {
+        return;
+    }
+    c->clear_stencil = s;
+    if (webgl_internal_is_angle_ctx(c)) {
+        c->gl.glClearStencil(s);
+    }
+}
+
+static void sw_clear_rgba_target(BridgeCtx *c, uint8_t *buf, uint32_t w, uint32_t h) {
+    if (!buf || w == 0 || h == 0) {
+        return;
+    }
     int64_t x0 = 0;
     int64_t y0 = 0;
-    int64_t x1 = (int64_t)c->width;
-    int64_t y1 = (int64_t)c->height;
+    int64_t x1 = (int64_t)w;
+    int64_t y1 = (int64_t)h;
     if (c->scissor_enabled) {
         int64_t sx0 = (int64_t)c->scissor_x;
         int64_t sy0 = (int64_t)c->scissor_y;
         int64_t sx1 = sx0 + (int64_t)c->scissor_w;
         int64_t sy1 = sy0 + (int64_t)c->scissor_h;
-        if (sx0 > x0) {
-            x0 = sx0;
-        }
-        if (sy0 > y0) {
-            y0 = sy0;
-        }
-        if (sx1 < x1) {
-            x1 = sx1;
-        }
-        if (sy1 < y1) {
-            y1 = sy1;
-        }
+        if (sx0 > x0) { x0 = sx0; }
+        if (sy0 > y0) { y0 = sy0; }
+        if (sx1 < x1) { x1 = sx1; }
+        if (sy1 < y1) { y1 = sy1; }
     }
     if (x0 >= x1 || y0 >= y1) {
         return;
     }
-
-    uint8_t r8 = float_to_u8(c->clear_r);
-    uint8_t g8 = float_to_u8(c->clear_g);
-    uint8_t b8 = float_to_u8(c->clear_b);
-    uint8_t a8 = float_to_u8(c->clear_a);
+    uint8_t r8 = webgl_internal_float_to_u8(c->clear_r);
+    uint8_t g8 = webgl_internal_float_to_u8(c->clear_g);
+    uint8_t b8 = webgl_internal_float_to_u8(c->clear_b);
+    uint8_t a8 = webgl_internal_float_to_u8(c->clear_a);
+    int mr = c->color_mask[0];
+    int mg = c->color_mask[1];
+    int mb = c->color_mask[2];
+    int ma = c->color_mask[3];
     for (int64_t y = y0; y < y1; y++) {
-        size_t row_off = (size_t)y * (size_t)c->width * 4u;
+        size_t row_off = (size_t)y * (size_t)w * 4u;
         for (int64_t x = x0; x < x1; x++) {
             size_t px = row_off + (size_t)x * 4u;
-            c->sw_rgba[px + 0] = r8;
-            c->sw_rgba[px + 1] = g8;
-            c->sw_rgba[px + 2] = b8;
-            c->sw_rgba[px + 3] = a8;
+            if (mr) { buf[px + 0] = r8; }
+            if (mg) { buf[px + 1] = g8; }
+            if (mb) { buf[px + 2] = b8; }
+            if (ma) { buf[px + 3] = a8; }
+        }
+    }
+}
+
+void webgl_bridge_clear(uint32_t handle, uint32_t mask) {
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
+    if (!c) {
+        return;
+    }
+    if (webgl_internal_is_angle_ctx(c)) {
+        c->gl.glClear(mask);
+        return;
+    }
+    if ((mask & WEBGL_GL_COLOR_BUFFER_BIT) == 0) {
+        return;
+    }
+    if (c->bound_draw_fbo == 0) {
+        sw_clear_rgba_target(c, c->sw_rgba, c->width, c->height);
+        return;
+    }
+    SwFbo *fb = webgl_internal_sw_find_fbo(c, c->bound_draw_fbo);
+    if (!fb) {
+        return;
+    }
+    for (uint32_t i = 0; i < 16u; i++) {
+        uint32_t db = fb->draw_buffers[i];
+        if (db >= WEBGL_GL_COLOR_ATTACHMENT0 && db <= WEBGL_GL_COLOR_ATTACHMENT15) {
+            uint32_t ci = db - WEBGL_GL_COLOR_ATTACHMENT0;
+            if (fb->color_attachments[ci] != 0 && !fb->color_is_rbo[ci]) {
+                SwTexture *t = webgl_internal_sw_find_texture(c, fb->color_attachments[ci]);
+                if (t && t->rgba) {
+                    sw_clear_rgba_target(c, t->rgba, t->width, t->height);
+                }
+            }
         }
     }
 }
 
 void webgl_bridge_enable(uint32_t handle, uint32_t cap) {
-    BridgeCtx *c = lookup_ctx(handle);
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
     if (!c) {
         return;
     }
     if (cap == WEBGL_GL_SCISSOR_TEST) {
         c->scissor_enabled = 1;
     }
-    if (is_angle_ctx(c)) {
+    if (webgl_internal_is_angle_ctx(c)) {
         c->gl.glEnable(cap);
     }
 }
 
 void webgl_bridge_disable(uint32_t handle, uint32_t cap) {
-    BridgeCtx *c = lookup_ctx(handle);
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
     if (!c) {
         return;
     }
     if (cap == WEBGL_GL_SCISSOR_TEST) {
         c->scissor_enabled = 0;
     }
-    if (is_angle_ctx(c)) {
+    if (webgl_internal_is_angle_ctx(c)) {
         c->gl.glDisable(cap);
     }
 }
 
 void webgl_bridge_blend_func(uint32_t handle, uint32_t sfactor, uint32_t dfactor) {
-    BridgeCtx *c = lookup_ctx(handle);
-    if (!c || !is_angle_ctx(c)) {
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
+    if (!c || !webgl_internal_is_angle_ctx(c)) {
         return;
     }
     c->gl.glBlendFunc(sfactor, dfactor);
 }
 
 void webgl_bridge_depth_func(uint32_t handle, uint32_t func) {
-    BridgeCtx *c = lookup_ctx(handle);
-    if (!c || !is_angle_ctx(c)) {
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
+    if (!c || !webgl_internal_is_angle_ctx(c)) {
         return;
     }
     c->gl.glDepthFunc(func);
 }
 
 void webgl_bridge_cull_face(uint32_t handle, uint32_t mode) {
-    BridgeCtx *c = lookup_ctx(handle);
-    if (!c || !is_angle_ctx(c)) {
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
+    if (!c || !webgl_internal_is_angle_ctx(c)) {
         return;
     }
     c->gl.glCullFace(mode);
 }
 
 void webgl_bridge_front_face(uint32_t handle, uint32_t mode) {
-    BridgeCtx *c = lookup_ctx(handle);
-    if (!c || !is_angle_ctx(c)) {
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
+    if (!c || !webgl_internal_is_angle_ctx(c)) {
         return;
     }
     c->gl.glFrontFace(mode);
 }
 
 void webgl_bridge_draw_arrays(uint32_t handle, uint32_t mode, int32_t first, int32_t count) {
-    BridgeCtx *c = lookup_ctx(handle);
-    if (!c || !is_angle_ctx(c)) {
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
+    if (!c || !webgl_internal_is_angle_ctx(c)) {
         return;
     }
     c->gl.glDrawArrays(mode, first, count);
@@ -2103,8 +2909,8 @@ void webgl_bridge_draw_elements(
     uint32_t index_type,
     uint64_t offset
 ) {
-    BridgeCtx *c = lookup_ctx(handle);
-    if (!c || !is_angle_ctx(c)) {
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
+    if (!c || !webgl_internal_is_angle_ctx(c)) {
         return;
     }
     const void *ptr = (const void *)(uintptr_t)offset;
@@ -2118,8 +2924,8 @@ void webgl_bridge_draw_arrays_instanced(
     int32_t  count,
     int32_t  instance_count
 ) {
-    BridgeCtx *c = lookup_ctx(handle);
-    if (!c || !is_angle_ctx(c) || !c->gl.glDrawArraysInstanced) {
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
+    if (!c || !webgl_internal_is_angle_ctx(c) || !c->gl.glDrawArraysInstanced) {
         return;
     }
     c->gl.glDrawArraysInstanced(mode, first, count, instance_count);
@@ -2133,8 +2939,8 @@ void webgl_bridge_draw_elements_instanced(
     uint64_t offset,
     int32_t  instance_count
 ) {
-    BridgeCtx *c = lookup_ctx(handle);
-    if (!c || !is_angle_ctx(c) || !c->gl.glDrawElementsInstanced) {
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
+    if (!c || !webgl_internal_is_angle_ctx(c) || !c->gl.glDrawElementsInstanced) {
         return;
     }
     const void *ptr = (const void *)(uintptr_t)offset;
@@ -2149,41 +2955,87 @@ int32_t webgl_bridge_read_pixels_rgba(
     int32_t      height,
     WebGlBytesRw dst
 ) {
-    BridgeCtx *c = lookup_ctx(handle);
-    if (!c || !bytes_rw_valid(dst)) {
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
+    if (!c || !webgl_internal_bytes_rw_valid(dst)) {
         return 0;
     }
     if (x < 0 || y < 0 || width <= 0 || height <= 0) {
         return 0;
     }
-    if ((int64_t)x > (int64_t)c->width || (int64_t)width > (int64_t)c->width - (int64_t)x) {
-        return 0;
-    }
-    if ((int64_t)y > (int64_t)c->height || (int64_t)height > (int64_t)c->height - (int64_t)y) {
-        return 0;
-    }
     size_t req_bytes = 0;
-    if (!calc_rgba_bytes((uint32_t)width, (uint32_t)height, &req_bytes)) {
+    if (!webgl_internal_calc_rgba_bytes((uint32_t)width, (uint32_t)height, &req_bytes)) {
         return 0;
     }
     if ((uint64_t)dst.len < (uint64_t)req_bytes) {
         return 0;
     }
 
-    if (is_angle_ctx(c)) {
+    if (webgl_internal_is_angle_ctx(c)) {
+        if (c->bound_read_fbo == 0) {
+            if ((int64_t)x > (int64_t)c->width || (int64_t)width > (int64_t)c->width - (int64_t)x ||
+                (int64_t)y > (int64_t)c->height || (int64_t)height > (int64_t)c->height - (int64_t)y) {
+                return 0;
+            }
+        }
         c->gl.glFinish();
         c->gl.glReadPixels(x, y, width, height, WEBGL_GL_RGBA, WEBGL_GL_UNSIGNED_BYTE, dst.data);
         return 1;
     }
-    if (!c->sw_rgba) {
+
+    const uint8_t *src_rgba = NULL;
+    uint32_t src_w = 0;
+    uint32_t src_h = 0;
+    if (c->bound_read_fbo == 0) {
+        src_rgba = c->sw_rgba;
+        src_w = c->width;
+        src_h = c->height;
+    } else {
+        SwFbo *fb = webgl_internal_sw_find_fbo(c, c->bound_read_fbo);
+        if (!fb) {
+            return 0;
+        }
+        uint32_t ci = 0;
+        if (fb->read_buffer >= WEBGL_GL_COLOR_ATTACHMENT0 &&
+            fb->read_buffer <= WEBGL_GL_COLOR_ATTACHMENT15) {
+            ci = fb->read_buffer - WEBGL_GL_COLOR_ATTACHMENT0;
+        } else {
+            return 0;
+        }
+        if (fb->color_attachments[ci] == 0) {
+            return 0;
+        }
+        if (!fb->color_is_rbo[ci]) {
+            SwTexture *t = webgl_internal_sw_find_texture(c, fb->color_attachments[ci]);
+            if (!t) {
+                return 0;
+            }
+            src_rgba = t->rgba;
+            src_w = t->width;
+            src_h = t->height;
+        } else {
+            SwRbo *r = webgl_internal_sw_find_rbo(c, fb->color_attachments[ci]);
+            if (!r) {
+                return 0;
+            }
+            src_w = r->width;
+            src_h = r->height;
+        }
+    }
+
+    if ((int64_t)x > (int64_t)src_w || (int64_t)width > (int64_t)src_w - (int64_t)x ||
+        (int64_t)y > (int64_t)src_h || (int64_t)height > (int64_t)src_h - (int64_t)y) {
         return 0;
+    }
+    if (!src_rgba) {
+        memset(dst.data, 0, req_bytes);
+        return 1;
     }
 
     size_t row_bytes = (size_t)width * 4u;
     for (int32_t row = 0; row < height; row++) {
-        size_t src_off = ((size_t)(y + row) * (size_t)c->width + (size_t)x) * 4u;
+        size_t src_off = ((size_t)(y + row) * (size_t)src_w + (size_t)x) * 4u;
         size_t dst_off = (size_t)row * row_bytes;
-        memcpy(dst.data + dst_off, c->sw_rgba + src_off, row_bytes);
+        memcpy(dst.data + dst_off, src_rgba + src_off, row_bytes);
     }
     return 1;
 }

@@ -31,13 +31,15 @@ fmt:
 fmt-check:
     goose format --check .
 
-# Compile C11 bridge shim with strict warning flags
+# Compile all C11 bridge shims with strict warning flags
 [unix]
 shims:
-    gcc -std=c11 -O2 -Wall -Wextra -Werror -c shim/angle_bridge.c -o /tmp/goose_webgl_shim.o
+    for f in shim/angle_bridge.c shim/bridge_pipeline_queries.c shim/bridge_textures_fbo.c shim/bridge_webgl2.c; do \
+        gcc -std=c11 -O2 -Wall -Wextra -Werror -c "$f" -o /tmp/goose_webgl_shim.o; \
+    done
     rm -f /tmp/goose_webgl_shim.o
 
 [windows]
 shims:
-    gcc -std=c11 -O2 -Wall -Wextra -Werror -c shim/angle_bridge.c -o "$env:TEMP\goose_webgl_shim.o"
+    foreach ($f in @('shim/angle_bridge.c','shim/bridge_pipeline_queries.c','shim/bridge_textures_fbo.c','shim/bridge_webgl2.c')) { gcc -std=c11 -O2 -Wall -Wextra -Werror -c $f -o "$env:TEMP\goose_webgl_shim.o"; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }
     Remove-Item -Force -ErrorAction SilentlyContinue "$env:TEMP\goose_webgl_shim.o"
