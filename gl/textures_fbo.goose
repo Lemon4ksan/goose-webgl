@@ -525,6 +525,13 @@ fn tf_unpack_bytes_3d(ctx: WebGlContext&, width: i32, height: i32, depth: i32, b
     return tf_add_u64(s1, depth_bytes);
 }
 
+fn tf_max_color_attachments(ctx: WebGlContext&) -> u32 {
+    if ctx.max_color_attachments > 0 && ctx.max_color_attachments <= WEBGL_MAX_DRAW_BUFFERS {
+        return ctx.max_color_attachments;
+    }
+    return 1;
+}
+
 fn tf_pack_bytes_2d(ctx: WebGlContext&, width: i32, height: i32, bpp: u64) -> u64, bool {
     if width == 0 || height == 0 {
         return 0, true;
@@ -537,8 +544,10 @@ fn tf_pack_bytes_2d(ctx: WebGlContext&, width: i32, height: i32, bpp: u64) -> u6
     let padded, ok3 = tf_add_u64(stride_raw, align - 1);
     guard ok3 else { return 0, false; }
     let row_stride = (padded / align) * align;
-    let skip_r, ok4 = tf_mul_u64(ctx.pack_skip_rows as u64, row_stride);
-    let skip_p, ok5 = tf_mul_u64(ctx.pack_skip_pixels as u64, bpp);
+    let skip_rows_u: u64 = if ctx.pack_skip_rows > 0 { ctx.pack_skip_rows as u64 } else { 0 };
+    let skip_px_u:   u64 = if ctx.pack_skip_pixels > 0 { ctx.pack_skip_pixels as u64 } else { 0 };
+    let skip_r, ok4 = tf_mul_u64(skip_rows_u, row_stride);
+    let skip_p, ok5 = tf_mul_u64(skip_px_u, bpp);
     let rows_bytes, ok6 = tf_mul_u64((height as u64) - 1, row_stride);
     guard ok4 && ok5 && ok6 else { return 0, false; }
     let s1, ok7 = tf_add_u64(skip_r, skip_p);
@@ -561,30 +570,52 @@ fn tf_check_unpack_pbo(ctx: WebGlContext&, pbo_offset: u64, req_bytes: u64) -> b
     return true;
 }
 
-fn tf_read_fb_dims(ctx: WebGlContext&) -> u32, u32, bool {
+fn tf_fbo_has_any_attachment(fbo: FboSlot&) -> bool {
+    for i in 16 {
+        if fbo.color_attachments[i] != WEBGL_HANDLE_NONE {
+            return true;
+        }
+    }
+    return fbo.depth_rbo != WEBGL_HANDLE_NONE || fbo.stencil_rbo != WEBGL_HANDLE_NONE ||
+        fbo.depth_stencil_rbo != WEBGL_HANDLE_NONE;
+}
+
+fn tf_check_read_fb(ctx: WebGlContext&) -> u32 {
     if ctx.bound_read_fbo == WEBGL_HANDLE_NONE {
         if ctx.read_buffer_mode == GL_NONE {
-            return 0, 0, false;
+            return GL_INVALID_OPERATION;
         }
-        return ctx.width, ctx.height, true;
+        return GL_NO_ERROR;
     }
     let fidx, fok = lookup_fbo(ctx, ctx.bound_read_fbo);
-    guard fok else { return 0, 0, false; }
+    guard fok else { return GL_INVALID_FRAMEBUFFER_OPERATION; }
     let fbo .= ctx.fbos[fidx];
-    guard fbo.read_buffer >= GL_COLOR_ATTACHMENT0 && fbo.read_buffer <= GL_COLOR_ATTACHMENT15 else {
-        return 0, 0, false;
+    guard tf_fbo_has_any_attachment(fbo) else {
+        return GL_INVALID_FRAMEBUFFER_OPERATION;
+    }
+    let max_ca = tf_max_color_attachments(ctx);
+    if fbo.read_buffer == GL_NONE || fbo.read_buffer < GL_COLOR_ATTACHMENT0 ||
+        fbo.read_buffer >= GL_COLOR_ATTACHMENT0 + max_ca {
+        return GL_INVALID_OPERATION;
     }
     let ci = (fbo.read_buffer - GL_COLOR_ATTACHMENT0) as i64;
     let att_h = fbo.color_attachments[ci];
-    guard att_h != WEBGL_HANDLE_NONE else { return 0, 0, false; }
+    guard att_h != WEBGL_HANDLE_NONE else { return GL_INVALID_OPERATION; }
     if fbo.color_is_rbo[ci] {
-        let ridx, rok = lookup_rbo(ctx, att_h);
-        guard rok else { return 0, 0, false; }
-        return ctx.rbos[ridx].width, ctx.rbos[ridx].height, true;
+        let _, rok = lookup_rbo(ctx, att_h);
+        return if rok { GL_NO_ERROR } else { GL_INVALID_OPERATION };
     }
-    let tidx, tok = lookup_texture(ctx, att_h);
-    guard tok else { return 0, 0, false; }
-    return ctx.textures[tidx].width, ctx.textures[tidx].height, true;
+    let _, tok = lookup_texture(ctx, att_h);
+    return if tok { GL_NO_ERROR } else { GL_INVALID_OPERATION };
+}
+
+fn tf_is_tex_level_defined(slot: TextureSlot&, face: i64, level: i32) -> bool {
+    let bit: u32 = (1 as u32) << (level as! u32);
+    if (slot.defined_levels_mask & bit) != 0 {
+        return true;
+    }
+    let cell = face * WEBGL_MAX_MIP_LEVELS + level;
+    return slot.face_level_bytes[cell] > 0;
 }
 
 fn tf_apply_tex_level_vram(
@@ -610,6 +641,7 @@ fn tf_apply_tex_level_vram(
     slot.face_level_bytes[cell] = req_bytes;
     slot.face_bytes[face] = slot.face_bytes[face] - old_cell + req_bytes;
     slot.byte_len = slot.byte_len - old_cell + req_bytes;
+    slot.defined_levels_mask |= (1 as u32) << (level as! u32);
     if level == 0 {
         slot.width = width as! u32;
         slot.height = height as! u32;
@@ -724,6 +756,11 @@ fn tf_commit_storage_slot(
     slot.bpp = internal_format_bytes_per_pixel(internal_format);
     slot.immutable = true;
     slot.levels = levels as! u32;
+    var mask: u32 = 0;
+    for l in 0..(levels as i64) {
+        mask |= (1 as u32) << (l as! u32);
+    }
+    slot.defined_levels_mask = mask;
     slot.has_mipmaps = levels > 1;
     return true;
 }
@@ -739,9 +776,11 @@ fn tf_is_tex_param_valid(ctx: WebGlContext&, pname: u32) -> bool {
     if pname == GL_TEXTURE_MAX_ANISOTROPY_EXT {
         return ctx.ext_anisotropic;
     }
-    return pname == GL_TEXTURE_MIN_FILTER || pname == GL_TEXTURE_MAG_FILTER ||
-        pname == GL_TEXTURE_WRAP_S || pname == GL_TEXTURE_WRAP_T ||
-        tf_is_tex_param_webgl2(pname);
+    if pname == GL_TEXTURE_MIN_FILTER || pname == GL_TEXTURE_MAG_FILTER ||
+        pname == GL_TEXTURE_WRAP_S || pname == GL_TEXTURE_WRAP_T {
+        return true;
+    }
+    return is_webgl2_context(ctx) && tf_is_tex_param_webgl2(pname);
 }
 
 fn tf_apply_tex_paramf(slot: TextureSlot&, pname: u32, param: f32) {
@@ -803,9 +842,32 @@ fn tf_is_valid_read_pixels_format(format: u32, webgl2: bool) -> bool {
         format == GL_RG_INTEGER || format == GL_RGB_INTEGER || format == GL_RGBA_INTEGER;
 }
 
+fn tf_is_valid_read_pixels_type(pixel_type: u32, webgl2: bool) -> bool {
+    if pixel_type == GL_UNSIGNED_BYTE || pixel_type == GL_UNSIGNED_SHORT_4_4_4_4 ||
+        pixel_type == GL_UNSIGNED_SHORT_5_5_5_1 || pixel_type == GL_UNSIGNED_SHORT_5_6_5 ||
+        pixel_type == GL_FLOAT || pixel_type == GL_HALF_FLOAT_OES {
+        return true;
+    }
+    if !webgl2 {
+        return false;
+    }
+    return pixel_type == GL_BYTE || pixel_type == GL_SHORT || pixel_type == GL_UNSIGNED_SHORT ||
+        pixel_type == GL_INT || pixel_type == GL_UNSIGNED_INT || pixel_type == GL_HALF_FLOAT ||
+        pixel_type == GL_UNSIGNED_INT_2_10_10_10_REV ||
+        pixel_type == GL_UNSIGNED_INT_10F_11F_11F_REV ||
+        pixel_type == GL_UNSIGNED_INT_5_9_9_9_REV;
+}
+
+fn tf_is_valid_internalformat(fmt: u32) -> bool {
+    if fmt == GL_ALPHA || fmt == GL_LUMINANCE || fmt == GL_LUMINANCE_ALPHA {
+        return false;
+    }
+    return rbo_bytes_per_pixel(fmt) > 0;
+}
+
 fn tf_check_one_invalidate_att(ctx: WebGlContext&, is_default: bool, att: u32) -> bool {
     let is_def_att = att == GL_COLOR || att == GL_DEPTH || att == GL_STENCIL;
-    let is_fbo_att = is_valid_fbo_attachment(att);
+    let is_fbo_att = is_valid_fbo_attachment_for_ctx(ctx, att);
     if is_default {
         if is_def_att { return true; }
         record_gl_error(ctx, if is_fbo_att { GL_INVALID_OPERATION } else { GL_INVALID_ENUM });
@@ -835,18 +897,12 @@ fn tf_validate_invalidate_attachments(
 
 fn tex_parameterf(ctx: WebGlContext&, target: u32, pname: u32, param: f32) {
     guard context_ready(ctx) else { return; }
-    guard is_valid_texture_target(target) else {
+    guard is_valid_texture_target_for_ctx(ctx, target) else {
         record_gl_error(ctx, GL_INVALID_ENUM);
-        return;
-    }
-    if (target == GL_TEXTURE_3D || target == GL_TEXTURE_2D_ARRAY) && !tf_require_webgl2(ctx) {
         return;
     }
     guard tf_is_tex_param_valid(ctx, pname) else {
         record_gl_error(ctx, GL_INVALID_ENUM);
-        return;
-    }
-    if tf_is_tex_param_webgl2(pname) && !tf_require_webgl2(ctx) {
         return;
     }
     if pname == GL_TEXTURE_MAX_ANISOTROPY_EXT {
@@ -891,14 +947,20 @@ fn copy_tex_image_2d(
         record_gl_error(ctx, GL_INVALID_VALUE);
         return;
     }
+    if !is_webgl2_context(ctx) && level > 0 && (width > 0 || height > 0) {
+        guard is_power_of_two(width) && is_power_of_two(height) else {
+            record_gl_error(ctx, GL_INVALID_VALUE);
+            return;
+        }
+    }
     let bpp = tf_copy_internal_bpp(internal_format);
     guard bpp > 0 else {
         record_gl_error(ctx, GL_INVALID_ENUM);
         return;
     }
-    let _, _, fb_ok = tf_read_fb_dims(ctx);
-    guard fb_ok else {
-        record_gl_error(ctx, GL_INVALID_FRAMEBUFFER_OPERATION);
+    let fb_err = tf_check_read_fb(ctx);
+    guard fb_err == GL_NO_ERROR else {
+        record_gl_error(ctx, fb_err);
         return;
     }
     let idx, ok = lookup_texture(ctx, bound_texture_for_target(ctx, target));
@@ -935,9 +997,9 @@ fn copy_tex_sub_image_2d(
         record_gl_error(ctx, GL_INVALID_VALUE);
         return;
     }
-    let _, _, fb_ok = tf_read_fb_dims(ctx);
-    guard fb_ok else {
-        record_gl_error(ctx, GL_INVALID_FRAMEBUFFER_OPERATION);
+    let fb_err = tf_check_read_fb(ctx);
+    guard fb_err == GL_NO_ERROR else {
+        record_gl_error(ctx, fb_err);
         return;
     }
     let idx, ok = lookup_texture(ctx, bound_texture_for_target(ctx, target));
@@ -978,9 +1040,9 @@ fn copy_tex_sub_image_3d(
         record_gl_error(ctx, GL_INVALID_VALUE);
         return;
     }
-    let _, _, fb_ok = tf_read_fb_dims(ctx);
-    guard fb_ok else {
-        record_gl_error(ctx, GL_INVALID_FRAMEBUFFER_OPERATION);
+    let fb_err = tf_check_read_fb(ctx);
+    guard fb_err == GL_NO_ERROR else {
+        record_gl_error(ctx, fb_err);
         return;
     }
     let idx, ok = lookup_texture(ctx, bound_texture_for_target(ctx, target));
@@ -1078,6 +1140,11 @@ fn compressed_tex_sub_image_2d(
         return;
     }
     let slot .= ctx.textures[idx];
+    let face = tf_face_index(target);
+    guard tf_is_tex_level_defined(slot, face, level) else {
+        record_gl_error(ctx, GL_INVALID_OPERATION);
+        return;
+    }
     if level == 0 {
         guard (xoffset as u64) + (width as u64) <= slot.width &&
             (yoffset as u64) + (height as u64) <= slot.height else {
@@ -1175,6 +1242,10 @@ fn compressed_tex_sub_image_3d(
         return;
     }
     let slot .= ctx.textures[idx];
+    guard tf_is_tex_level_defined(slot, 0, level) else {
+        record_gl_error(ctx, GL_INVALID_OPERATION);
+        return;
+    }
     if level == 0 {
         guard (xoffset as u64) + (width as u64) <= slot.width &&
             (yoffset as u64) + (height as u64) <= slot.height &&
@@ -1428,6 +1499,10 @@ fn tex_sub_image_3d(
         return;
     }
     let slot .= ctx.textures[idx];
+    guard tf_is_tex_level_defined(slot, 0, level) else {
+        record_gl_error(ctx, GL_INVALID_OPERATION);
+        return;
+    }
     if level == 0 {
         guard (xoffset as u64) + (width as u64) <= slot.width &&
             (yoffset as u64) + (height as u64) <= slot.height &&
@@ -1472,7 +1547,7 @@ fn tex_image_2d_pbo(
         return;
     }
     guard level >= 0 && level < (WEBGL_MAX_MIP_LEVELS as! i32) && border == 0 &&
-        width >= 0 && height >= 0 &&
+        width >= 0 && height >= 0 && pbo_offset <= 0x7FFFFFFFFFFFFFFF &&
         (width as u32) <= ctx.limits.max_viewport_width &&
         (height as u32) <= ctx.limits.max_viewport_height else {
         record_gl_error(ctx, GL_INVALID_VALUE);
@@ -1524,7 +1599,8 @@ fn tex_sub_image_2d_pbo(
         return;
     }
     guard level >= 0 && level < (WEBGL_MAX_MIP_LEVELS as! i32) &&
-        xoffset >= 0 && yoffset >= 0 && width >= 0 && height >= 0 else {
+        xoffset >= 0 && yoffset >= 0 && width >= 0 && height >= 0 &&
+        pbo_offset <= 0x7FFFFFFFFFFFFFFF else {
         record_gl_error(ctx, GL_INVALID_VALUE);
         return;
     }
@@ -1539,6 +1615,11 @@ fn tex_sub_image_2d_pbo(
         return;
     }
     let slot .= ctx.textures[idx];
+    let face = tf_face_index(target);
+    guard tf_is_tex_level_defined(slot, face, level) else {
+        record_gl_error(ctx, GL_INVALID_OPERATION);
+        return;
+    }
     if level == 0 {
         guard (xoffset as u64) + (width as u64) <= slot.width &&
             (yoffset as u64) + (height as u64) <= slot.height else {
@@ -1575,7 +1656,7 @@ fn tex_image_3d_pbo(
         return;
     }
     guard level >= 0 && level < (WEBGL_MAX_MIP_LEVELS as! i32) && border == 0 &&
-        width >= 0 && height >= 0 && depth >= 0 &&
+        width >= 0 && height >= 0 && depth >= 0 && pbo_offset <= 0x7FFFFFFFFFFFFFFF &&
         (width as u32) <= ctx.limits.max_viewport_width &&
         (height as u32) <= ctx.limits.max_viewport_height &&
         (depth as u32) <= ctx.limits.max_viewport_width else {
@@ -1636,7 +1717,7 @@ fn tex_sub_image_3d_pbo(
     }
     guard level >= 0 && level < (WEBGL_MAX_MIP_LEVELS as! i32) &&
         xoffset >= 0 && yoffset >= 0 && zoffset >= 0 &&
-        width >= 0 && height >= 0 && depth >= 0 else {
+        width >= 0 && height >= 0 && depth >= 0 && pbo_offset <= 0x7FFFFFFFFFFFFFFF else {
         record_gl_error(ctx, GL_INVALID_VALUE);
         return;
     }
@@ -1651,6 +1732,10 @@ fn tex_sub_image_3d_pbo(
         return;
     }
     let slot .= ctx.textures[idx];
+    guard tf_is_tex_level_defined(slot, 0, level) else {
+        record_gl_error(ctx, GL_INVALID_OPERATION);
+        return;
+    }
     if level == 0 {
         guard (xoffset as u64) + (width as u64) <= slot.width &&
             (yoffset as u64) + (height as u64) <= slot.height &&
@@ -1687,7 +1772,7 @@ fn compressed_tex_image_2d_pbo(
         return;
     }
     guard level >= 0 && level < (WEBGL_MAX_MIP_LEVELS as! i32) && border == 0 &&
-        width >= 0 && height >= 0 && image_size >= 0 &&
+        width >= 0 && height >= 0 && image_size >= 0 && pbo_offset <= 0x7FFFFFFFFFFFFFFF &&
         (width as u32) <= ctx.limits.max_viewport_width &&
         (height as u32) <= ctx.limits.max_viewport_height else {
         record_gl_error(ctx, GL_INVALID_VALUE);
@@ -1733,7 +1818,8 @@ fn compressed_tex_sub_image_2d_pbo(
         return;
     }
     guard level >= 0 && level < (WEBGL_MAX_MIP_LEVELS as! i32) &&
-        xoffset >= 0 && yoffset >= 0 && width >= 0 && height >= 0 && image_size >= 0 else {
+        xoffset >= 0 && yoffset >= 0 && width >= 0 && height >= 0 &&
+        image_size >= 0 && pbo_offset <= 0x7FFFFFFFFFFFFFFF else {
         record_gl_error(ctx, GL_INVALID_VALUE);
         return;
     }
@@ -1748,6 +1834,11 @@ fn compressed_tex_sub_image_2d_pbo(
         return;
     }
     let slot .= ctx.textures[idx];
+    let face = tf_face_index(target);
+    guard tf_is_tex_level_defined(slot, face, level) else {
+        record_gl_error(ctx, GL_INVALID_OPERATION);
+        return;
+    }
     if level == 0 {
         guard (xoffset as u64) + (width as u64) <= slot.width &&
             (yoffset as u64) + (height as u64) <= slot.height else {
@@ -1780,6 +1871,7 @@ fn compressed_tex_image_3d_pbo(
     }
     guard level >= 0 && level < (WEBGL_MAX_MIP_LEVELS as! i32) && border == 0 &&
         width >= 0 && height >= 0 && depth >= 0 && image_size >= 0 &&
+        pbo_offset <= 0x7FFFFFFFFFFFFFFF &&
         (width as u32) <= ctx.limits.max_viewport_width &&
         (height as u32) <= ctx.limits.max_viewport_height &&
         (depth as u32) <= ctx.limits.max_viewport_width else {
@@ -1829,7 +1921,8 @@ fn compressed_tex_sub_image_3d_pbo(
     }
     guard level >= 0 && level < (WEBGL_MAX_MIP_LEVELS as! i32) &&
         xoffset >= 0 && yoffset >= 0 && zoffset >= 0 &&
-        width >= 0 && height >= 0 && depth >= 0 && image_size >= 0 else {
+        width >= 0 && height >= 0 && depth >= 0 && image_size >= 0 &&
+        pbo_offset <= 0x7FFFFFFFFFFFFFFF else {
         record_gl_error(ctx, GL_INVALID_VALUE);
         return;
     }
@@ -1844,6 +1937,10 @@ fn compressed_tex_sub_image_3d_pbo(
         return;
     }
     let slot .= ctx.textures[idx];
+    guard tf_is_tex_level_defined(slot, 0, level) else {
+        record_gl_error(ctx, GL_INVALID_OPERATION);
+        return;
+    }
     if level == 0 {
         guard (xoffset as u64) + (width as u64) <= slot.width &&
             (yoffset as u64) + (height as u64) <= slot.height &&
@@ -1938,14 +2035,20 @@ fn sampler_parameterf(ctx: WebGlContext&, sampler: u32, pname: u32, param: f32) 
 }
 
 fn get_sampler_parameter_i32(ctx: WebGlContext&, sampler: u32, pname: u32) -> i32 {
-    guard context_ready(ctx) && tf_require_webgl2(ctx) else { return 0; }
+    ctx.last_query_ok = true;
+    guard context_ready(ctx) && tf_require_webgl2(ctx) else {
+        ctx.last_query_ok = false;
+        return 0;
+    }
     guard tf_is_valid_sampler_pname(ctx, pname) else {
         record_gl_error(ctx, GL_INVALID_ENUM);
+        ctx.last_query_ok = false;
         return 0;
     }
     let idx, ok = lookup_sampler(ctx, sampler);
     guard ok else {
         record_gl_error(ctx, GL_INVALID_OPERATION);
+        ctx.last_query_ok = false;
         return 0;
     }
     let slot .= ctx.samplers[idx];
@@ -1962,18 +2065,25 @@ fn get_sampler_parameter_i32(ctx: WebGlContext&, sampler: u32, pname: u32) -> i3
     if pname == GL_TEXTURE_COMPARE_MODE { return slot.compare_mode as! i32; }
     if pname == GL_TEXTURE_COMPARE_FUNC { return slot.compare_func as! i32; }
     if pname == GL_TEXTURE_MAX_ANISOTROPY_EXT { return slot.max_anisotropy as! i32; }
+    ctx.last_query_ok = false;
     return 0;
 }
 
 fn get_sampler_parameter_f32(ctx: WebGlContext&, sampler: u32, pname: u32) -> f32 {
-    guard context_ready(ctx) && tf_require_webgl2(ctx) else { return 0.0; }
+    ctx.last_query_ok = true;
+    guard context_ready(ctx) && tf_require_webgl2(ctx) else {
+        ctx.last_query_ok = false;
+        return 0.0;
+    }
     guard tf_is_valid_sampler_pname(ctx, pname) else {
         record_gl_error(ctx, GL_INVALID_ENUM);
+        ctx.last_query_ok = false;
         return 0.0;
     }
     let idx, ok = lookup_sampler(ctx, sampler);
     guard ok else {
         record_gl_error(ctx, GL_INVALID_OPERATION);
+        ctx.last_query_ok = false;
         return 0.0;
     }
     let slot .= ctx.samplers[idx];
@@ -1990,6 +2100,7 @@ fn get_sampler_parameter_f32(ctx: WebGlContext&, sampler: u32, pname: u32) -> f3
     if pname == GL_TEXTURE_WRAP_R { return slot.wrap_r as! i32; }
     if pname == GL_TEXTURE_COMPARE_MODE { return slot.compare_mode as! i32; }
     if pname == GL_TEXTURE_COMPARE_FUNC { return slot.compare_func as! i32; }
+    ctx.last_query_ok = false;
     return 0.0;
 }
 
@@ -2053,11 +2164,15 @@ fn get_internalformat_parameter(
     pname:           u32,
     dst:             i32[:],
 ) -> i32 {
-    guard context_ready(ctx) && tf_require_webgl2(ctx) else { return 0; }
-    guard target == GL_RENDERBUFFER &&
-        (pname == GL_SAMPLES || pname == GL_NUM_SAMPLE_COUNTS) &&
-        rbo_bytes_per_pixel(internal_format) > 0 else {
+    ctx.last_query_ok = true;
+    guard context_ready(ctx) && tf_require_webgl2(ctx) else {
+        ctx.last_query_ok = false;
+        return 0;
+    }
+    let pname_ok = pname == GL_SAMPLES || (!ctx.defer_async_queries && pname == GL_NUM_SAMPLE_COUNTS);
+    guard target == GL_RENDERBUFFER && pname_ok && tf_is_valid_internalformat(internal_format) else {
         record_gl_error(ctx, GL_INVALID_ENUM);
+        ctx.last_query_ok = false;
         return 0;
     }
     guard dst.len > 0 else { return 0; }
@@ -2073,7 +2188,7 @@ fn framebuffer_texture_layer(
     layer:      i32,
 ) {
     guard context_ready(ctx) && tf_require_webgl2(ctx) else { return; }
-    guard is_valid_fbo_target(target) && is_valid_fbo_attachment(attachment) else {
+    guard is_valid_fbo_target_for_ctx(ctx, target) && is_valid_fbo_attachment_for_ctx(ctx, attachment) else {
         record_gl_error(ctx, GL_INVALID_ENUM);
         return;
     }
@@ -2153,7 +2268,7 @@ fn blit_framebuffer(
 }
 
 fn tf_read_buffer_default(ctx: WebGlContext&, src: u32) {
-    let is_color_att = src >= GL_COLOR_ATTACHMENT0 && src <= GL_COLOR_ATTACHMENT15;
+    let is_color_att = src >= GL_COLOR_ATTACHMENT0 && src <= GL_COLOR_ATTACHMENT0 + 31;
     if src != GL_NONE && src != GL_BACK {
         record_gl_error(ctx, if is_color_att { GL_INVALID_OPERATION } else { GL_INVALID_ENUM });
         return;
@@ -2168,9 +2283,11 @@ fn tf_read_buffer_fbo(ctx: WebGlContext&, src: u32) {
         record_gl_error(ctx, GL_INVALID_OPERATION);
         return;
     }
-    let is_color_att = src >= GL_COLOR_ATTACHMENT0 && src <= GL_COLOR_ATTACHMENT15;
-    if src != GL_NONE && !is_color_att {
-        record_gl_error(ctx, if src == GL_BACK { GL_INVALID_OPERATION } else { GL_INVALID_ENUM });
+    let max_ca = tf_max_color_attachments(ctx);
+    let is_valid_ca = src >= GL_COLOR_ATTACHMENT0 && src < GL_COLOR_ATTACHMENT0 + max_ca;
+    if src != GL_NONE && !is_valid_ca {
+        let is_oob_ca = src >= GL_COLOR_ATTACHMENT0 + max_ca && src <= GL_COLOR_ATTACHMENT0 + 31;
+        record_gl_error(ctx, if src == GL_BACK || is_oob_ca { GL_INVALID_OPERATION } else { GL_INVALID_ENUM });
         return;
     }
     ctx.fbos[fidx].read_buffer = src;
@@ -2187,12 +2304,13 @@ fn read_buffer(ctx: WebGlContext&, src: u32) {
 }
 
 fn tf_validate_fbo_draw_buffers(ctx: WebGlContext&, buffers: const u32[:]) -> bool {
+    let max_ca = tf_max_color_attachments(ctx);
     for b, i in buffers {
         let expected = GL_COLOR_ATTACHMENT0 + (i as! u32);
         if b == GL_NONE || b == expected {
             continue;
         }
-        let is_att = b == GL_BACK || (b >= GL_COLOR_ATTACHMENT0 && b <= GL_COLOR_ATTACHMENT15);
+        let is_att = b == GL_BACK || (b >= GL_COLOR_ATTACHMENT0 && b < GL_COLOR_ATTACHMENT0 + max_ca);
         record_gl_error(ctx, if is_att { GL_INVALID_OPERATION } else { GL_INVALID_ENUM });
         return false;
     }
@@ -2208,7 +2326,8 @@ fn tf_draw_buffers_default(ctx: WebGlContext&, buffers: const u32[:]) {
     if buffers.len == 1 {
         b0 = buffers[0];
         if b0 != GL_NONE && b0 != GL_BACK {
-            let is_att = b0 >= GL_COLOR_ATTACHMENT0 && b0 <= GL_COLOR_ATTACHMENT15;
+            let max_ca = tf_max_color_attachments(ctx);
+            let is_att = b0 >= GL_COLOR_ATTACHMENT0 && b0 < GL_COLOR_ATTACHMENT0 + max_ca;
             record_gl_error(ctx, if is_att { GL_INVALID_OPERATION } else { GL_INVALID_ENUM });
             return;
         }
@@ -2234,7 +2353,8 @@ fn tf_draw_buffers_fbo(ctx: WebGlContext&, buffers: const u32[:]) {
 
 fn draw_buffers(ctx: WebGlContext&, buffers: const u32[:]) {
     guard context_ready(ctx) && tf_require_webgl2(ctx) else { return; }
-    guard buffers.len >= 0 && buffers.len <= WEBGL_MAX_DRAW_BUFFERS else {
+    let max_ca = tf_max_color_attachments(ctx);
+    guard buffers.len >= 0 && (buffers.len as u32) <= max_ca else {
         record_gl_error(ctx, GL_INVALID_VALUE);
         return;
     }
@@ -2248,7 +2368,8 @@ fn draw_buffers(ctx: WebGlContext&, buffers: const u32[:]) {
 fn clear_bufferfv(ctx: WebGlContext&, buffer: u32, drawbuffer: i32, values: const f32[:]) {
     guard context_ready(ctx) && tf_require_webgl2(ctx) else { return; }
     if buffer == GL_COLOR {
-        guard drawbuffer >= 0 && drawbuffer < (WEBGL_MAX_DRAW_BUFFERS as! i32) && values.len >= 4 else {
+        let max_ca = tf_max_color_attachments(ctx) as! i32;
+        guard drawbuffer >= 0 && drawbuffer < max_ca && values.len >= 4 else {
             record_gl_error(ctx, GL_INVALID_VALUE);
             return;
         }
@@ -2271,7 +2392,8 @@ fn clear_bufferfv(ctx: WebGlContext&, buffer: u32, drawbuffer: i32, values: cons
 fn clear_bufferiv(ctx: WebGlContext&, buffer: u32, drawbuffer: i32, values: const i32[:]) {
     guard context_ready(ctx) && tf_require_webgl2(ctx) else { return; }
     if buffer == GL_COLOR {
-        guard drawbuffer >= 0 && drawbuffer < (WEBGL_MAX_DRAW_BUFFERS as! i32) && values.len >= 4 else {
+        let max_ca = tf_max_color_attachments(ctx) as! i32;
+        guard drawbuffer >= 0 && drawbuffer < max_ca && values.len >= 4 else {
             record_gl_error(ctx, GL_INVALID_VALUE);
             return;
         }
@@ -2297,7 +2419,8 @@ fn clear_bufferuiv(ctx: WebGlContext&, buffer: u32, drawbuffer: i32, values: con
         record_gl_error(ctx, GL_INVALID_ENUM);
         return;
     }
-    guard drawbuffer >= 0 && drawbuffer < (WEBGL_MAX_DRAW_BUFFERS as! i32) && values.len >= 4 else {
+    let max_ca = tf_max_color_attachments(ctx) as! i32;
+    guard drawbuffer >= 0 && drawbuffer < max_ca && values.len >= 4 else {
         record_gl_error(ctx, GL_INVALID_VALUE);
         return;
     }
@@ -2323,7 +2446,7 @@ fn clear_bufferfi(ctx: WebGlContext&, buffer: u32, drawbuffer: i32, depth: f32, 
 
 fn invalidate_framebuffer(ctx: WebGlContext&, target: u32, attachments: const u32[:]) {
     guard context_ready(ctx) && tf_require_webgl2(ctx) else { return; }
-    guard is_valid_fbo_target(target) else {
+    guard is_valid_fbo_target_for_ctx(ctx, target) else {
         record_gl_error(ctx, GL_INVALID_ENUM);
         return;
     }
@@ -2344,7 +2467,7 @@ fn invalidate_sub_framebuffer(
     height:      i32,
 ) {
     guard context_ready(ctx) && tf_require_webgl2(ctx) else { return; }
-    guard is_valid_fbo_target(target) else {
+    guard is_valid_fbo_target_for_ctx(ctx, target) else {
         record_gl_error(ctx, GL_INVALID_ENUM);
         return;
     }
@@ -2359,33 +2482,43 @@ fn invalidate_sub_framebuffer(
     native_invalidate_sub_framebuffer(ctx.native_handle, target, attachments, x, y, width, height);
 }
 
+fn tf_validate_pack_params(ctx: WebGlContext&, width: i32, height: i32) -> bool {
+    if width == 0 || height == 0 {
+        return true;
+    }
+    let eff_row_len: i64 = if ctx.pack_row_length > 0 { ctx.pack_row_length } else { width };
+    let skip_px:     i64 = if ctx.pack_skip_pixels > 0 { ctx.pack_skip_pixels } else { 0 };
+    guard skip_px + width <= eff_row_len else {
+        record_gl_error(ctx, GL_INVALID_OPERATION);
+        return false;
+    }
+    return true;
+}
+
 fn tf_validate_read_pixels_common(
     ctx:        WebGlContext&,
-    x:          i32,
-    y:          i32,
     width:      i32,
     height:     i32,
     format:     u32,
     pixel_type: u32,
 ) -> u64, bool {
-    guard x >= 0 && y >= 0 && width >= 0 && height >= 0 else {
+    guard width >= 0 && height >= 0 else {
         record_gl_error(ctx, GL_INVALID_VALUE);
         return 0, false;
     }
+    let wgl2 = is_webgl2_context(ctx);
     let bpp = tex_bytes_per_pixel(format, pixel_type);
-    guard bpp > 0 && tf_is_valid_read_pixels_format(format, is_webgl2_context(ctx)) else {
+    guard bpp > 0 && tf_is_valid_read_pixels_format(format, wgl2) &&
+        tf_is_valid_read_pixels_type(pixel_type, wgl2) else {
         record_gl_error(ctx, GL_INVALID_ENUM);
         return 0, false;
     }
-    let fb_w, fb_h, fb_ok = tf_read_fb_dims(ctx);
-    guard fb_ok else {
-        record_gl_error(ctx, GL_INVALID_FRAMEBUFFER_OPERATION);
+    let fb_err = tf_check_read_fb(ctx);
+    guard fb_err == GL_NO_ERROR else {
+        record_gl_error(ctx, fb_err);
         return 0, false;
     }
-    let xend = (x as u64) + (width as u64);
-    let yend = (y as u64) + (height as u64);
-    guard xend <= fb_w && yend <= fb_h else {
-        record_gl_error(ctx, GL_INVALID_VALUE);
+    guard tf_validate_pack_params(ctx, width, height) else {
         return 0, false;
     }
     let req_bytes, ok_pack = tf_pack_bytes_2d(ctx, width, height, bpp);
@@ -2411,7 +2544,7 @@ fn read_pixels(
         record_gl_error(ctx, GL_INVALID_OPERATION);
         return;
     }
-    let req_bytes, ok = tf_validate_read_pixels_common(ctx, x, y, width, height, format, pixel_type);
+    let req_bytes, ok = tf_validate_read_pixels_common(ctx, width, height, format, pixel_type);
     guard ok else { return; }
     guard (dst.len as u64) >= req_bytes else {
         record_gl_error(ctx, GL_INVALID_OPERATION);
@@ -2434,12 +2567,16 @@ fn read_pixels_pbo(
     pbo_offset: u64,
 ) {
     guard context_ready(ctx) && tf_require_webgl2(ctx) else { return; }
+    guard pbo_offset <= 0x7FFFFFFFFFFFFFFF else {
+        record_gl_error(ctx, GL_INVALID_VALUE);
+        return;
+    }
     let pidx, pok = lookup_buffer(ctx, ctx.bound_pixel_pack_buffer);
     guard pok else {
         record_gl_error(ctx, GL_INVALID_OPERATION);
         return;
     }
-    let req_bytes, ok = tf_validate_read_pixels_common(ctx, x, y, width, height, format, pixel_type);
+    let req_bytes, ok = tf_validate_read_pixels_common(ctx, width, height, format, pixel_type);
     guard ok else { return; }
     let pbo_len = ctx.buffers[pidx].byte_len;
     guard pbo_offset <= pbo_len && req_bytes <= pbo_len - pbo_offset else {

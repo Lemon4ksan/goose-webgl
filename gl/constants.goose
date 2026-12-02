@@ -689,14 +689,24 @@ const GL_TRANSFORM_FEEDBACK_BINDING:                    u32 = 0x8E25;
 
 // ---- Common WebGL Extension Constants --------------------------------------
 
-const GL_TEXTURE_MAX_ANISOTROPY_EXT:     u32 = 0x84FE;
-const GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT: u32 = 0x84FF;
-const GL_HALF_FLOAT_OES:                 u32 = 0x8D61;
-const GL_UNSIGNED_INT_24_8_WEBGL:        u32 = 0x84FA;
-const GL_UNMASKED_VENDOR_WEBGL:          u32 = 0x9245;
-const GL_UNMASKED_RENDERER_WEBGL:        u32 = 0x9246;
-const GL_COMPLETION_STATUS_KHR:          u32 = 0x91B1;
-const GL_QUERY_COUNTER_BITS_EXT:         u32 = 0x8864;
-const GL_TIME_ELAPSED_EXT:               u32 = 0x88BF;
-const GL_TIMESTAMP_EXT:                  u32 = 0x8E28;
-const GL_GPU_DISJOINT_EXT:               u32 = 0x8FBB;
+const GL_TEXTURE_MAX_ANISOTROPY_EXT:          u32 = 0x84FE;
+const GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT:      u32 = 0x84FF;
+const GL_HALF_FLOAT_OES:                      u32 = 0x8D61;
+const GL_UNSIGNED_INT_24_8_WEBGL:             u32 = 0x84FA;
+const GL_UNMASKED_VENDOR_WEBGL:               u32 = 0x9245;
+const GL_UNMASKED_RENDERER_WEBGL:             u32 = 0x9246;
+const GL_COMPLETION_STATUS_KHR:               u32 = 0x91B1;
+const GL_QUERY_COUNTER_BITS_EXT:              u32 = 0x8864;
+const GL_TIME_ELAPSED_EXT:                    u32 = 0x88BF;
+const GL_TIMESTAMP_EXT:                       u32 = 0x8E28;
+const GL_GPU_DISJOINT_EXT:                    u32 = 0x8FBB;
+const GL_FRAGMENT_SHADER_DERIVATIVE_HINT_OES: u32 = 0x8B8B;
+const GL_VERTEX_ARRAY_BINDING_OES:            u32 = 0x85B5;
+const GL_VERTEX_ATTRIB_ARRAY_DIVISOR_ANGLE:   u32 = 0x88FE;
+const GL_RGBA16F_EXT:                         u32 = 0x881A;
+const GL_RGB16F_EXT:                          u32 = 0x881B;
+const GL_RGBA32F_EXT:                         u32 = 0x8814;
+const GL_RGB32F_EXT:                          u32 = 0x8815;
+
+// WebGL 2.0 MAX_CLIENT_WAIT_TIMEOUT_WEBGL ceiling (1000ms in nanoseconds).
+const WEBGL2_MAX_CLIENT_WAIT_TIMEOUT_NS: u64 = 1000000000;

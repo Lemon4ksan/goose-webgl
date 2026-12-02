@@ -9,6 +9,14 @@
 static BridgeCtx g_ctxs[WEBGL_MAX_CONTEXTS];
 static uint32_t  g_ctx_gen[WEBGL_MAX_CONTEXTS];
 
+#if defined(_MSC_VER)
+static __declspec(thread) uint32_t g_current_angle_handle = 0;
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && !defined(__STDC_NO_THREADS__)
+static _Thread_local uint32_t g_current_angle_handle = 0;
+#else
+static __thread uint32_t g_current_angle_handle = 0;
+#endif
+
 // ============================================================================
 // Internal slice validation, string, path, and dynamic-library helpers
 // ============================================================================
@@ -679,6 +687,13 @@ static int load_gles_symbols(const WebGlEglApi *egl, WebGlLibHandle gles_lib, We
     LOAD_GL_OPT(glMultiDrawElementsANGLE);
     LOAD_GL_OPT(glMultiDrawArraysInstancedANGLE);
     LOAD_GL_OPT(glMultiDrawElementsInstancedANGLE);
+    LOAD_GL_OPT(glGenVertexArraysOES);
+    LOAD_GL_OPT(glDeleteVertexArraysOES);
+    LOAD_GL_OPT(glBindVertexArrayOES);
+    LOAD_GL_OPT(glIsVertexArrayOES);
+    LOAD_GL_OPT(glVertexAttribDivisorANGLE);
+    LOAD_GL_OPT(glDrawArraysInstancedANGLE);
+    LOAD_GL_OPT(glDrawElementsInstancedANGLE);
 #undef LOAD_GL_REQ
 #undef LOAD_GL_OPT
     return 1;
@@ -713,7 +728,7 @@ static int open_angle_pair(const char *lib_dir, WebGlLibHandle *out_egl, WebGlLi
 // Context lookup & software resource table helpers
 // ============================================================================
 
-BridgeCtx *webgl_internal_lookup_ctx(uint32_t handle) {
+static BridgeCtx *lookup_ctx_raw(uint32_t handle) {
     if (handle == 0) {
         return NULL;
     }
@@ -725,6 +740,24 @@ BridgeCtx *webgl_internal_lookup_ctx(uint32_t handle) {
     BridgeCtx *c = &g_ctxs[slot - 1];
     if (!c->active || c->generation != gen) {
         return NULL;
+    }
+    return c;
+}
+
+BridgeCtx *webgl_internal_lookup_ctx(uint32_t handle) {
+    BridgeCtx *c = lookup_ctx_raw(handle);
+    if (!c) {
+        return NULL;
+    }
+    if (webgl_internal_is_angle_ctx(c) &&
+        g_current_angle_handle != handle &&
+        c->egl_dpy != WEBGL_EGL_NO_DISPLAY &&
+        c->egl_ctx != WEBGL_EGL_NO_CONTEXT &&
+        c->egl_surf != WEBGL_EGL_NO_SURFACE &&
+        c->egl.eglMakeCurrent) {
+        if (c->egl.eglMakeCurrent(c->egl_dpy, c->egl_surf, c->egl_surf, c->egl_ctx) == WEBGL_EGL_TRUE) {
+            g_current_angle_handle = handle;
+        }
     }
     return c;
 }
@@ -1514,6 +1547,28 @@ static WebGlEnum angle_attach_depth_stencil_rbo(
             c->gl.glFramebufferRenderbuffer(
                 WEBGL_GL_FRAMEBUFFER, WEBGL_GL_DEPTH_STENCIL_ATTACHMENT, WEBGL_GL_RENDERBUFFER, 0
             );
+        } else {
+            c->gl.glRenderbufferStorage(
+                WEBGL_GL_RENDERBUFFER, WEBGL_GL_DEPTH24_STENCIL8, (WebGlSizei)w, (WebGlSizei)h
+            );
+            c->gl.glFramebufferRenderbuffer(
+                WEBGL_GL_FRAMEBUFFER, WEBGL_GL_DEPTH_ATTACHMENT, WEBGL_GL_RENDERBUFFER, *out_rbo
+            );
+            c->gl.glFramebufferRenderbuffer(
+                WEBGL_GL_FRAMEBUFFER, WEBGL_GL_STENCIL_ATTACHMENT, WEBGL_GL_RENDERBUFFER, *out_rbo
+            );
+            status = c->gl.glCheckFramebufferStatus(WEBGL_GL_FRAMEBUFFER);
+            if (status == WEBGL_GL_FRAMEBUFFER_COMPLETE) {
+                drain_gl_errors(c);
+                return status;
+            }
+            c->gl.glFramebufferRenderbuffer(
+                WEBGL_GL_FRAMEBUFFER, WEBGL_GL_DEPTH_ATTACHMENT, WEBGL_GL_RENDERBUFFER, 0
+            );
+            c->gl.glFramebufferRenderbuffer(
+                WEBGL_GL_FRAMEBUFFER, WEBGL_GL_STENCIL_ATTACHMENT, WEBGL_GL_RENDERBUFFER, 0
+            );
+            drain_gl_errors(c);
         }
         c->gl.glRenderbufferStorage(
             WEBGL_GL_RENDERBUFFER, WEBGL_GL_DEPTH_COMPONENT16, (WebGlSizei)w, (WebGlSizei)h
@@ -1763,7 +1818,23 @@ static int angle_create_offscreen_fbo(BridgeCtx *c, uint32_t w, uint32_t h, int 
     return status == WEBGL_GL_FRAMEBUFFER_COMPLETE ? 1 : 0;
 }
 
+static int angle_display_shared_by_other_ctx(const BridgeCtx *c) {
+    if (!c || c->egl_dpy == WEBGL_EGL_NO_DISPLAY) {
+        return 0;
+    }
+    for (uint32_t i = 0; i < WEBGL_MAX_CONTEXTS; i++) {
+        const BridgeCtx *other = &g_ctxs[i];
+        if (other != c && other->active &&
+            webgl_internal_is_angle_ctx(other) &&
+            other->egl_dpy == c->egl_dpy) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static void angle_teardown(BridgeCtx *c) {
+    int dpy_shared = angle_display_shared_by_other_ctx(c);
     if (c->egl_dpy != WEBGL_EGL_NO_DISPLAY && c->egl.eglMakeCurrent) {
         if (c->egl_ctx != WEBGL_EGL_NO_CONTEXT && c->egl_surf != WEBGL_EGL_NO_SURFACE) {
             c->egl.eglMakeCurrent(c->egl_dpy, c->egl_surf, c->egl_surf, c->egl_ctx);
@@ -1780,6 +1851,7 @@ static void angle_teardown(BridgeCtx *c) {
             }
         }
         c->egl.eglMakeCurrent(c->egl_dpy, WEBGL_EGL_NO_SURFACE, WEBGL_EGL_NO_SURFACE, WEBGL_EGL_NO_CONTEXT);
+        g_current_angle_handle = 0;
     }
     if (c->egl_ctx != WEBGL_EGL_NO_CONTEXT && c->egl.eglDestroyContext) {
         c->egl.eglDestroyContext(c->egl_dpy, c->egl_ctx);
@@ -1787,7 +1859,7 @@ static void angle_teardown(BridgeCtx *c) {
     if (c->egl_surf != WEBGL_EGL_NO_SURFACE && c->egl.eglDestroySurface) {
         c->egl.eglDestroySurface(c->egl_dpy, c->egl_surf);
     }
-    if (c->egl_dpy != WEBGL_EGL_NO_DISPLAY && c->egl.eglTerminate) {
+    if (!dpy_shared && c->egl_dpy != WEBGL_EGL_NO_DISPLAY && c->egl.eglTerminate) {
         c->egl.eglTerminate(c->egl_dpy);
     }
     close_lib(c->gles_lib);
@@ -1944,7 +2016,8 @@ static int try_init_angle(BridgeCtx *c, uint32_t w, uint32_t h, const char *lib_
     WebGlEglConfig cfg = NULL;
     WebGlEglInt num_cfg = 0;
     int es3 = 0;
-    if (c->egl.eglChooseConfig(c->egl_dpy, cfg_es3, &cfg, 1, &num_cfg) == WEBGL_EGL_TRUE && num_cfg > 0) {
+    int want_es3 = (c->webgl_version != 1u);
+    if (want_es3 && c->egl.eglChooseConfig(c->egl_dpy, cfg_es3, &cfg, 1, &num_cfg) == WEBGL_EGL_TRUE && num_cfg > 0) {
         es3 = 1;
     } else if (c->egl.eglChooseConfig(c->egl_dpy, cfg_es2, &cfg, 1, &num_cfg) != WEBGL_EGL_TRUE || num_cfg == 0) {
         angle_teardown(c);
@@ -1984,6 +2057,10 @@ static int try_init_angle(BridgeCtx *c, uint32_t w, uint32_t h, const char *lib_
     if (!load_gles_symbols(&c->egl, c->gles_lib, &c->gl)) {
         angle_teardown(c);
         return 0;
+    }
+    if (!es3 && c->angle_webgl_compat && c->gl.glRequestExtensionANGLE) {
+        c->gl.glRequestExtensionANGLE("GL_OES_packed_depth_stencil");
+        drain_gl_errors(c);
     }
     if (!angle_create_offscreen_fbo(c, w, h, es3)) {
         angle_teardown(c);
@@ -2065,6 +2142,7 @@ uint32_t webgl_bridge_create_context_ex(
     c->width = width;
     c->height = height;
     c->attr_flags = attr_flags;
+    c->webgl_version = (attr_flags & WEBGL_ATTR_VERSION_1) ? 1u : 2u;
     c->requested_platform = platform;
     c->max_vram_bytes = max_vram_bytes > 0 ? max_vram_bytes : (uint64_t)WEBGL_MAX_FB_BYTES;
     c->viewport_w = (int32_t)width;
@@ -2111,11 +2189,15 @@ uint32_t webgl_bridge_create_context_ex(
     }
     c->generation = g_ctx_gen[slot_idx];
     c->active = 1;
+    uint32_t out_handle = (c->generation << 8) | (slot_idx + 1u);
+    if (webgl_internal_is_angle_ctx(c)) {
+        g_current_angle_handle = out_handle;
+    }
 
     if (out_active_backend) {
         *out_active_backend = c->backend_kind;
     }
-    return (c->generation << 8) | (slot_idx + 1u);
+    return out_handle;
 }
 
 uint32_t webgl_bridge_create_context(
@@ -2140,7 +2222,7 @@ uint32_t webgl_bridge_create_context(
 }
 
 void webgl_bridge_destroy_context(uint32_t handle) {
-    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
+    BridgeCtx *c = lookup_ctx_raw(handle);
     if (!c) {
         return;
     }
@@ -2151,8 +2233,27 @@ void webgl_bridge_destroy_context(uint32_t handle) {
     memset(c, 0, sizeof(*c));
 }
 
-int32_t webgl_bridge_resize(uint32_t handle, uint32_t width, uint32_t height) {
+int32_t webgl_bridge_get_max_color_attachments(uint32_t handle) {
     BridgeCtx *c = webgl_internal_lookup_ctx(handle);
+    if (!c) {
+        return 1;
+    }
+    if (c->backend_kind == WEBGL_ACTIVE_ANGLE_GLES2) {
+        return 1;
+    }
+    if (c->backend_kind == WEBGL_ACTIVE_ANGLE_GLES3) {
+        WebGlInt val = 8;
+        c->gl.glGetIntegerv(WEBGL_GL_MAX_COLOR_ATTACHMENTS, &val);
+        if (val < 1) {
+            return 1;
+        }
+        return val > 16 ? 16 : val;
+    }
+    return 8;
+}
+
+int32_t webgl_bridge_resize(uint32_t handle, uint32_t width, uint32_t height) {
+    BridgeCtx *c = lookup_ctx_raw(handle);
     if (!c) {
         return 0;
     }
@@ -2164,6 +2265,7 @@ int32_t webgl_bridge_resize(uint32_t handle, uint32_t width, uint32_t height) {
         if (c->egl.eglMakeCurrent(c->egl_dpy, c->egl_surf, c->egl_surf, c->egl_ctx) != WEBGL_EGL_TRUE) {
             return 0;
         }
+        g_current_angle_handle = handle;
         int use_es3 = (c->backend_kind == WEBGL_ACTIVE_ANGLE_GLES3) ? 1 : 0;
         if (!angle_create_offscreen_fbo(c, width, height, use_es3)) {
             return 0;
@@ -2192,14 +2294,18 @@ int32_t webgl_bridge_resize(uint32_t handle, uint32_t width, uint32_t height) {
 }
 
 int32_t webgl_bridge_make_current(uint32_t handle) {
-    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
+    BridgeCtx *c = lookup_ctx_raw(handle);
     if (!c) {
         return 0;
     }
     if (!webgl_internal_is_angle_ctx(c)) {
         return 1;
     }
-    return c->egl.eglMakeCurrent(c->egl_dpy, c->egl_surf, c->egl_surf, c->egl_ctx) == WEBGL_EGL_TRUE ? 1 : 0;
+    if (c->egl.eglMakeCurrent(c->egl_dpy, c->egl_surf, c->egl_surf, c->egl_ctx) != WEBGL_EGL_TRUE) {
+        return 0;
+    }
+    g_current_angle_handle = handle;
+    return 1;
 }
 
 uint32_t webgl_bridge_get_error(uint32_t handle) {
@@ -2281,18 +2387,17 @@ void webgl_bridge_delete_buffer(uint32_t handle, uint32_t id) {
         return;
     }
     if (c->bound_array_buf == id) { c->bound_array_buf = 0; }
-    if (c->bound_element_buf == id) { c->bound_element_buf = 0; }
+    if (c->bound_vao == 0 && c->bound_element_buf == id) { c->bound_element_buf = 0; }
     if (c->bound_uniform_buf == id) { c->bound_uniform_buf = 0; }
     if (c->bound_copy_read_buf == id) { c->bound_copy_read_buf = 0; }
     if (c->bound_copy_write_buf == id) { c->bound_copy_write_buf = 0; }
     if (c->bound_pixel_pack_buf == id) { c->bound_pixel_pack_buf = 0; }
     if (c->bound_pixel_unpack_buf == id) { c->bound_pixel_unpack_buf = 0; }
     if (c->bound_tfb_buf == id) { c->bound_tfb_buf = 0; }
-    if (c->sw_vaos) {
-        for (uint32_t i = 0; i < WEBGL_MAX_SW_VAOS; i++) {
-            if (c->sw_vaos[i].active && c->sw_vaos[i].ebo_id == id) {
-                c->sw_vaos[i].ebo_id = 0;
-            }
+    if (c->bound_vao != 0 && c->sw_vaos) {
+        SwVao *cur_vao = webgl_internal_sw_find_vao(c, c->bound_vao);
+        if (cur_vao && cur_vao->ebo_id == id) {
+            cur_vao->ebo_id = 0;
         }
     }
     SwBuffer *buf = webgl_internal_sw_find_buffer(c, id);
@@ -3025,6 +3130,53 @@ uint32_t webgl_bridge_program_sampler_units_mask(uint32_t handle, uint32_t prog_
     return mask;
 }
 
+static uint32_t attrib_gl_type_slots(WebGlEnum atype) {
+    if (atype == 0x8B5Au || atype == 0x8B65u || atype == 0x8B66u) { return 2u; } // MAT2, MAT2x3, MAT2x4
+    if (atype == 0x8B5Bu || atype == 0x8B67u || atype == 0x8B68u) { return 3u; } // MAT3, MAT3x2, MAT3x4
+    if (atype == 0x8B5Cu || atype == 0x8B69u || atype == 0x8B6Au) { return 4u; } // MAT4, MAT4x2, MAT4x3
+    return 1u;
+}
+
+uint32_t webgl_bridge_program_active_attribs_mask(uint32_t handle, uint32_t prog_id) {
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
+    if (!c || prog_id == 0) {
+        return 0xFFFFu;
+    }
+    if (!webgl_internal_is_angle_ctx(c)) {
+        return 0xFFFFu;
+    }
+    WebGlInt count = 0;
+    c->gl.glGetProgramiv(prog_id, WEBGL_GL_ACTIVE_ATTRIBUTES, &count);
+    if (count <= 0) {
+        return 0u;
+    }
+    uint32_t mask = 0u;
+    for (WebGlInt i = 0; i < count; i++) {
+        char name[256];
+        WebGlSizei nlen = 0;
+        WebGlInt sz = 0;
+        WebGlEnum atype = 0;
+        name[0] = '\0';
+        c->gl.glGetActiveAttrib(prog_id, (WebGlUint)i, (WebGlSizei)sizeof(name), &nlen, &sz, &atype, name);
+        if (nlen <= 0) {
+            continue;
+        }
+        WebGlInt loc = c->gl.glGetAttribLocation(prog_id, name);
+        if (loc < 0) {
+            continue;
+        }
+        uint32_t cols = attrib_gl_type_slots(atype);
+        uint32_t total = cols * (sz > 1 ? (uint32_t)sz : 1u);
+        for (uint32_t k = 0; k < total; k++) {
+            uint32_t slot = (uint32_t)loc + k;
+            if (slot < 16u) {
+                mask |= (1u << slot);
+            }
+        }
+    }
+    return mask;
+}
+
 void webgl_bridge_uniform1i(uint32_t handle, int32_t loc, int32_t v0) {
     BridgeCtx *c = webgl_internal_lookup_ctx(handle);
     if (!c || loc < 0) {
@@ -3557,14 +3709,23 @@ uint32_t webgl_bridge_create_vertex_array(uint32_t handle) {
     if (!c) {
         return 0;
     }
-    if (webgl_internal_is_angle_ctx(c) && c->gl.glGenVertexArrays) {
+    if (webgl_internal_is_angle_ctx(c)) {
         WebGlUint id = 0;
-        c->gl.glGenVertexArrays(1, &id);
+        if (c->backend_kind == WEBGL_ACTIVE_ANGLE_GLES2 && c->gl.glGenVertexArraysOES) {
+            c->gl.glGenVertexArraysOES(1, &id);
+        } else if (c->gl.glGenVertexArrays) {
+            c->gl.glGenVertexArrays(1, &id);
+        } else if (c->gl.glGenVertexArraysOES) {
+            c->gl.glGenVertexArraysOES(1, &id);
+        } else {
+            goto sw_vao_alloc;
+        }
         if (id != 0) {
             (void)sw_ensure_shadow_vao(c, id);
         }
         return id;
     }
+sw_vao_alloc:
     if (!c->sw_vaos) {
         return c->next_sw_id++;
     }
@@ -3592,9 +3753,13 @@ void webgl_bridge_delete_vertex_array(uint32_t handle, uint32_t id) {
         memset(v, 0, sizeof(*v));
     }
     if (webgl_internal_is_angle_ctx(c)) {
-        if (c->gl.glDeleteVertexArrays) {
-            WebGlUint vid = id;
+        WebGlUint vid = id;
+        if (c->backend_kind == WEBGL_ACTIVE_ANGLE_GLES2 && c->gl.glDeleteVertexArraysOES) {
+            c->gl.glDeleteVertexArraysOES(1, &vid);
+        } else if (c->gl.glDeleteVertexArrays) {
             c->gl.glDeleteVertexArrays(1, &vid);
+        } else if (c->gl.glDeleteVertexArraysOES) {
+            c->gl.glDeleteVertexArraysOES(1, &vid);
         }
     }
 }
@@ -3605,8 +3770,14 @@ void webgl_bridge_bind_vertex_array(uint32_t handle, uint32_t id) {
         return;
     }
     c->bound_vao = id;
-    if (webgl_internal_is_angle_ctx(c) && c->gl.glBindVertexArray) {
-        c->gl.glBindVertexArray(id);
+    if (webgl_internal_is_angle_ctx(c)) {
+        if (c->backend_kind == WEBGL_ACTIVE_ANGLE_GLES2 && c->gl.glBindVertexArrayOES) {
+            c->gl.glBindVertexArrayOES(id);
+        } else if (c->gl.glBindVertexArray) {
+            c->gl.glBindVertexArray(id);
+        } else if (c->gl.glBindVertexArrayOES) {
+            c->gl.glBindVertexArrayOES(id);
+        }
     }
 }
 
@@ -3774,7 +3945,12 @@ void webgl_bridge_framebuffer_renderbuffer(
     }
     if (webgl_internal_is_angle_ctx(c)) {
         WebGlEnum real_target = (c->backend_kind == WEBGL_ACTIVE_ANGLE_GLES2) ? WEBGL_GL_FRAMEBUFFER : target;
-        c->gl.glFramebufferRenderbuffer(real_target, attachment, rbo_target, rbo_id);
+        if (c->backend_kind == WEBGL_ACTIVE_ANGLE_GLES2 && attachment == WEBGL_GL_DEPTH_STENCIL_ATTACHMENT) {
+            c->gl.glFramebufferRenderbuffer(real_target, WEBGL_GL_DEPTH_ATTACHMENT, rbo_target, rbo_id);
+            c->gl.glFramebufferRenderbuffer(real_target, WEBGL_GL_STENCIL_ATTACHMENT, rbo_target, rbo_id);
+        } else {
+            c->gl.glFramebufferRenderbuffer(real_target, attachment, rbo_target, rbo_id);
+        }
         return;
     }
     uint32_t fbo_id = (target == WEBGL_GL_READ_FRAMEBUFFER) ? c->bound_read_fbo : c->bound_draw_fbo;
@@ -3891,7 +4067,11 @@ void webgl_bridge_renderbuffer_storage(
         return;
     }
     if (webgl_internal_is_angle_ctx(c)) {
-        c->gl.glRenderbufferStorage(target, internal_format, width, height);
+        WebGlEnum real_fmt = internal_format;
+        if (c->backend_kind == WEBGL_ACTIVE_ANGLE_GLES2 && internal_format == WEBGL_GL_DEPTH_STENCIL) {
+            real_fmt = WEBGL_GL_DEPTH24_STENCIL8;
+        }
+        c->gl.glRenderbufferStorage(target, real_fmt, width, height);
         return;
     }
     SwRbo *r = webgl_internal_sw_find_rbo(c, c->bound_rbo);
@@ -4156,10 +4336,16 @@ void webgl_bridge_draw_arrays_instanced(
     int32_t  instance_count
 ) {
     BridgeCtx *c = webgl_internal_lookup_ctx(handle);
-    if (!c || !webgl_internal_is_angle_ctx(c) || !c->gl.glDrawArraysInstanced) {
+    if (!c || !webgl_internal_is_angle_ctx(c)) {
         return;
     }
-    c->gl.glDrawArraysInstanced(mode, first, count, instance_count);
+    if (c->backend_kind == WEBGL_ACTIVE_ANGLE_GLES2 && c->gl.glDrawArraysInstancedANGLE) {
+        c->gl.glDrawArraysInstancedANGLE(mode, first, count, instance_count);
+    } else if (c->gl.glDrawArraysInstanced) {
+        c->gl.glDrawArraysInstanced(mode, first, count, instance_count);
+    } else if (c->gl.glDrawArraysInstancedANGLE) {
+        c->gl.glDrawArraysInstancedANGLE(mode, first, count, instance_count);
+    }
 }
 
 void webgl_bridge_draw_elements_instanced(
@@ -4171,11 +4357,17 @@ void webgl_bridge_draw_elements_instanced(
     int32_t  instance_count
 ) {
     BridgeCtx *c = webgl_internal_lookup_ctx(handle);
-    if (!c || !webgl_internal_is_angle_ctx(c) || !c->gl.glDrawElementsInstanced) {
+    if (!c || !webgl_internal_is_angle_ctx(c)) {
         return;
     }
     const void *ptr = (const void *)(uintptr_t)offset;
-    c->gl.glDrawElementsInstanced(mode, count, index_type, ptr, instance_count);
+    if (c->backend_kind == WEBGL_ACTIVE_ANGLE_GLES2 && c->gl.glDrawElementsInstancedANGLE) {
+        c->gl.glDrawElementsInstancedANGLE(mode, count, index_type, ptr, instance_count);
+    } else if (c->gl.glDrawElementsInstanced) {
+        c->gl.glDrawElementsInstanced(mode, count, index_type, ptr, instance_count);
+    } else if (c->gl.glDrawElementsInstancedANGLE) {
+        c->gl.glDrawElementsInstancedANGLE(mode, count, index_type, ptr, instance_count);
+    }
 }
 
 int32_t webgl_bridge_read_pixels_rgba(

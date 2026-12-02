@@ -139,14 +139,6 @@ int32_t webgl_bridge_get_supported_extensions(uint32_t handle, WebGlBytesRw dst)
     if (!c || !webgl_internal_bytes_rw_valid(dst) || dst.len == 0) {
         return 0;
     }
-    if (!webgl_internal_is_angle_ctx(c)) {
-        static const char kSwExts[] =
-            "EXT_texture_filter_anisotropic WEBGL_debug_renderer_info WEBGL_lose_context "
-            "KHR_parallel_shader_compile WEBGL_multi_draw EXT_disjoint_timer_query_webgl2 "
-            "EXT_color_buffer_float EXT_color_buffer_half_float OES_texture_float_linear "
-            "OES_element_index_uint OES_standard_derivatives OES_vertex_array_object";
-        return webgl_internal_copy_str_to_slice(kSwExts, dst);
-    }
     static const char *const kWebGlExtNames[] = {
         "EXT_texture_filter_anisotropic",
         "WEBGL_debug_renderer_info",
@@ -157,9 +149,14 @@ int32_t webgl_bridge_get_supported_extensions(uint32_t handle, WebGlBytesRw dst)
         "EXT_color_buffer_float",
         "EXT_color_buffer_half_float",
         "OES_texture_float_linear",
+        "EXT_float_blend",
         "OES_element_index_uint",
         "OES_standard_derivatives",
         "OES_vertex_array_object",
+        "ANGLE_instanced_arrays",
+        "OES_texture_half_float",
+        "OES_texture_float",
+        "WEBGL_color_buffer_float",
     };
     size_t pos = 0;
     size_t n_webgl = sizeof(kWebGlExtNames) / sizeof(kWebGlExtNames[0]);
@@ -171,26 +168,6 @@ int32_t webgl_bridge_get_supported_extensions(uint32_t handle, WebGlBytesRw dst)
         if (is_extension_supported_native(handle, probe) != 0) {
             pos = pq_append_ext_token(dst, pos, kWebGlExtNames[i]);
         }
-    }
-    if (c->backend_kind == WEBGL_ACTIVE_ANGLE_GLES3 && c->gl.glGetStringi) {
-        WebGlInt count = 0;
-        c->gl.glGetIntegerv(WEBGL_GL_NUM_EXTENSIONS, &count);
-        for (WebGlInt i = 0; i < count; i++) {
-            const uint8_t *ext = c->gl.glGetStringi(WEBGL_GL_EXTENSIONS, (WebGlUint)i);
-            if (!ext || ext[0] == '\0') {
-                continue;
-            }
-            size_t next_pos = pq_append_ext_token(dst, pos, (const char *)ext);
-            if (next_pos == pos) {
-                break;
-            }
-            pos = next_pos;
-        }
-        return (int32_t)pos;
-    }
-    const uint8_t *s = c->gl.glGetString(WEBGL_GL_EXTENSIONS);
-    if (s && s[0] != '\0') {
-        pos = pq_append_ext_token(dst, pos, (const char *)s);
     }
     return (int32_t)pos;
 }
@@ -800,17 +777,56 @@ int32_t webgl_bridge_get_floatv(uint32_t handle, uint32_t pname, WebGlFloatsRw d
     return 0;
 }
 
+static int32_t pq_format_webgl_prefixed_str(const char *prefix, const char *inner, WebGlBytesRw dst) {
+    char tmp[512];
+    size_t plen = strlen(prefix);
+    size_t ilen = inner ? strlen(inner) : 0u;
+    size_t pos = 0;
+    if (plen >= sizeof(tmp) - 4u) {
+        return 0;
+    }
+    memcpy(tmp, prefix, plen);
+    pos = plen;
+    tmp[pos++] = ' ';
+    tmp[pos++] = '(';
+    if (ilen > 0u) {
+        size_t max_in = sizeof(tmp) - pos - 2u;
+        if (ilen > max_in) {
+            ilen = max_in;
+        }
+        memcpy(tmp + pos, inner, ilen);
+        pos += ilen;
+    }
+    tmp[pos++] = ')';
+    tmp[pos] = '\0';
+    return webgl_internal_copy_str_to_slice(tmp, dst);
+}
+
 int32_t webgl_bridge_get_string(uint32_t handle, uint32_t pname, WebGlBytesRw dst) {
     BridgeCtx *c = webgl_internal_lookup_ctx(handle);
     if (!c || !webgl_internal_bytes_rw_valid(dst) || dst.len <= 0) {
         return 0;
     }
+    int is_v1 = (c->webgl_version == 1u);
     if (webgl_internal_is_angle_ctx(c)) {
         uint32_t gl_name = pname;
         if (pname == PQ_GL_UNMASKED_VENDOR_WEBGL) { gl_name = WEBGL_GL_VENDOR; }
         else if (pname == PQ_GL_UNMASKED_RENDERER_WEBGL) { gl_name = WEBGL_GL_RENDERER; }
         const uint8_t *s = c->gl.glGetString(gl_name);
-        return s ? webgl_internal_copy_str_to_slice((const char *)s, dst) : 0;
+        if (!s) {
+            return 0;
+        }
+        if (pname == WEBGL_GL_VERSION) {
+            return pq_format_webgl_prefixed_str(is_v1 ? "WebGL 1.0" : "WebGL 2.0", (const char *)s, dst);
+        }
+        if (pname == PQ_GL_SHADING_LANGUAGE_VERSION) {
+            return pq_format_webgl_prefixed_str(
+                is_v1 ? "WebGL GLSL ES 1.00" : "WebGL GLSL ES 3.00",
+                (const char *)s,
+                dst
+            );
+        }
+        return webgl_internal_copy_str_to_slice((const char *)s, dst);
     }
     if (pname == WEBGL_GL_VENDOR || pname == PQ_GL_UNMASKED_VENDOR_WEBGL) {
         return webgl_internal_copy_str_to_slice("goose-webgl", dst);
@@ -819,10 +835,16 @@ int32_t webgl_bridge_get_string(uint32_t handle, uint32_t pname, WebGlBytesRw ds
         return webgl_internal_copy_str_to_slice("goose-webgl SoftwareNull", dst);
     }
     if (pname == WEBGL_GL_VERSION) {
-        return webgl_internal_copy_str_to_slice("WebGL 2.0 (goose-webgl SoftwareNull)", dst);
+        return webgl_internal_copy_str_to_slice(
+            is_v1 ? "WebGL 1.0 (goose-webgl SoftwareNull)" : "WebGL 2.0 (goose-webgl SoftwareNull)",
+            dst
+        );
     }
     if (pname == PQ_GL_SHADING_LANGUAGE_VERSION) {
-        return webgl_internal_copy_str_to_slice("WebGL GLSL ES 3.00 (goose-webgl SoftwareNull)", dst);
+        return webgl_internal_copy_str_to_slice(
+            is_v1 ? "WebGL GLSL ES 1.00 (goose-webgl SoftwareNull)" : "WebGL GLSL ES 3.00 (goose-webgl SoftwareNull)",
+            dst
+        );
     }
     return 0;
 }
@@ -845,6 +867,8 @@ int32_t webgl_bridge_get_framebuffer_attachment_param(
         if (attachment == PQ_GL_BACK) { real_att = WEBGL_GL_COLOR_ATTACHMENT0; }
         else if (attachment == PQ_GL_DEPTH) { real_att = WEBGL_GL_DEPTH_ATTACHMENT; }
         else if (attachment == PQ_GL_STENCIL) { real_att = WEBGL_GL_STENCIL_ATTACHMENT; }
+    } else if (c->backend_kind == WEBGL_ACTIVE_ANGLE_GLES2 && attachment == WEBGL_GL_DEPTH_STENCIL_ATTACHMENT) {
+        real_att = WEBGL_GL_DEPTH_ATTACHMENT;
     }
     c->gl.glGetFramebufferAttachmentParameteriv(real_target, real_att, pname, &val);
     return val;

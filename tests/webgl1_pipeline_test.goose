@@ -477,9 +477,11 @@ fn test_shaders_uniforms_and_vertex_attribs(t: lit::T&) {
         );
         sub.assert_eq(webgl::get_shader_parameter(ctx, vs, webgl::GL_COMPILE_STATUS), 1, "COMPILE_STATUS");
         sub.assert_eq(webgl::get_shader_parameter(ctx, vs, webgl::GL_DELETE_STATUS), 0, "DELETE_STATUS");
-        sub.assert_true(
-            webgl::get_shader_parameter(ctx, vs, webgl::GL_SHADER_SOURCE_LENGTH) > 0,
-            "SHADER_SOURCE_LENGTH",
+        let _ = webgl::get_shader_parameter(ctx, vs, webgl::GL_SHADER_SOURCE_LENGTH);
+        sub.assert_eq(
+            webgl::get_error(ctx),
+            webgl::GL_INVALID_ENUM,
+            "SHADER_SOURCE_LENGTH rejected per WebGL spec",
         );
 
         var src_out: u8[>..] = [];
@@ -694,13 +696,29 @@ fn test_predicates_getters_and_extensions(t: lit::T&) {
         let sh = webgl::create_shader(ctx, webgl::GL_VERTEX_SHADER);
         let tex = webgl::create_texture(ctx);
         let vao = webgl::create_vertex_array(ctx);
-        sub.assert_true(webgl::is_buffer(ctx, buf), "is_buffer live");
-        sub.assert_true(webgl::is_framebuffer(ctx, fbo), "is_framebuffer live");
+        sub.assert_false(webgl::is_buffer(ctx, buf), "is_buffer false before first bind");
+        sub.assert_false(webgl::is_framebuffer(ctx, fbo), "is_framebuffer false before first bind");
         sub.assert_true(webgl::is_program(ctx, prog), "is_program live");
-        sub.assert_true(webgl::is_renderbuffer(ctx, rbo), "is_renderbuffer live");
+        sub.assert_false(webgl::is_renderbuffer(ctx, rbo), "is_renderbuffer false before first bind");
         sub.assert_true(webgl::is_shader(ctx, sh), "is_shader live");
-        sub.assert_true(webgl::is_texture(ctx, tex), "is_texture live");
-        sub.assert_true(webgl::is_vertex_array(ctx, vao), "is_vertex_array live");
+        sub.assert_false(webgl::is_texture(ctx, tex), "is_texture false before first bind");
+        sub.assert_false(webgl::is_vertex_array(ctx, vao), "is_vertex_array false before first bind");
+
+        webgl::bind_buffer(ctx, webgl::GL_ARRAY_BUFFER, buf);
+        webgl::bind_framebuffer(ctx, webgl::GL_FRAMEBUFFER, fbo);
+        webgl::bind_renderbuffer(ctx, webgl::GL_RENDERBUFFER, rbo);
+        webgl::bind_texture(ctx, webgl::GL_TEXTURE_2D, tex);
+        webgl::bind_vertex_array(ctx, vao);
+        sub.assert_true(webgl::is_buffer(ctx, buf), "is_buffer live after bind");
+        sub.assert_true(webgl::is_framebuffer(ctx, fbo), "is_framebuffer live after bind");
+        sub.assert_true(webgl::is_renderbuffer(ctx, rbo), "is_renderbuffer live after bind");
+        sub.assert_true(webgl::is_texture(ctx, tex), "is_texture live after bind");
+        sub.assert_true(webgl::is_vertex_array(ctx, vao), "is_vertex_array live after bind");
+        webgl::bind_buffer(ctx, webgl::GL_ARRAY_BUFFER, 0);
+        webgl::bind_framebuffer(ctx, webgl::GL_FRAMEBUFFER, 0);
+        webgl::bind_renderbuffer(ctx, webgl::GL_RENDERBUFFER, 0);
+        webgl::bind_texture(ctx, webgl::GL_TEXTURE_2D, 0);
+        webgl::bind_vertex_array(ctx, 0);
 
         webgl::delete_buffer(ctx, buf);
         webgl::delete_framebuffer(ctx, fbo);

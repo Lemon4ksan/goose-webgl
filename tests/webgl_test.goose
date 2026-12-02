@@ -181,12 +181,18 @@ fn test_buffers_vaos_and_stale_handles(t: lit::T&) {
         webgl::bind_vertex_array(ctx, vao);
         webgl::enable_vertex_attrib_array(ctx, 0);
 
-        // vertex_attrib_pointer without ARRAY_BUFFER bound must fail.
+        // Per WebGL spec, vertex_attrib_pointer without ARRAY_BUFFER succeeds only when offset == 0.
         webgl::vertex_attrib_pointer(ctx, 0, 3, webgl::GL_FLOAT, false, 12, 0);
         sub.assert_eq(
             webgl::get_error(ctx),
+            webgl::GL_NO_ERROR,
+            "attrib pointer without VBO and offset == 0 ok",
+        );
+        webgl::vertex_attrib_pointer(ctx, 0, 3, webgl::GL_FLOAT, false, 12, 4);
+        sub.assert_eq(
+            webgl::get_error(ctx),
             webgl::GL_INVALID_OPERATION,
-            "attrib pointer without VBO fails",
+            "attrib pointer without VBO and non-zero offset fails",
         );
 
         let vbo = webgl::create_buffer(ctx);
@@ -318,20 +324,42 @@ fn test_shaders_programs_and_draw_guards(t: lit::T&) {
             "out-of-bounds draw_elements rejected",
         );
 
-        // Stale shader and program rejection.
+        // Deferred shader & program deletion and stale handle rejection.
         webgl::delete_shader(ctx, vs);
         webgl::delete_program(ctx, prog);
+        // Program is still current (delete_pending == true), so re-using it is INVALID_OPERATION.
         webgl::use_program(ctx, prog);
         sub.assert_eq(
             webgl::get_error(ctx),
             webgl::GL_INVALID_OPERATION,
-            "stale program rejected in use_program",
+            "delete-pending program rejected in use_program",
+        );
+        // Unbinding finalizes prog and its delete-pending attached shader vs.
+        webgl::use_program(ctx, 0);
+        sub.assert_eq(webgl::get_error(ctx), webgl::GL_NO_ERROR, "unbind program finalizes deleted objects");
+        webgl::use_program(ctx, prog);
+        sub.assert_eq(
+            webgl::get_error(ctx),
+            webgl::GL_INVALID_VALUE,
+            "deleted same-context program rejected with INVALID_VALUE",
         );
         webgl::shader_source(ctx, vs, vs_src);
         sub.assert_eq(
             webgl::get_error(ctx),
+            webgl::GL_INVALID_VALUE,
+            "deleted same-context shader rejected with INVALID_VALUE",
+        );
+        webgl::use_program(ctx, webgl::WEBGL_FOREIGN_HANDLE);
+        sub.assert_eq(
+            webgl::get_error(ctx),
             webgl::GL_INVALID_OPERATION,
-            "stale shader rejected in shader_source",
+            "foreign program handle rejected with INVALID_OPERATION",
+        );
+        webgl::shader_source(ctx, webgl::WEBGL_FOREIGN_HANDLE, vs_src);
+        sub.assert_eq(
+            webgl::get_error(ctx),
+            webgl::GL_INVALID_OPERATION,
+            "foreign shader handle rejected with INVALID_OPERATION",
         );
 
         webgl::webgl_destroy_context(ctx);

@@ -543,12 +543,18 @@ fn test_attribs_and_range_draw(t: lit::T&) {
         webgl::vertex_attrib_divisor(ctx, 16, 1);
         sub.assert_eq(webgl::get_error(ctx), webgl::GL_INVALID_VALUE, "divisor index >= 16 rejected");
 
-        // vertex_attrib_ipointer requires bound ARRAY_BUFFER + integer type + aligned offset/stride.
+        // Per WebGL 2.0 spec, vertex_attrib_ipointer without ARRAY_BUFFER succeeds only when offset == 0.
         webgl::vertex_attrib_ipointer(ctx, 1, 2, webgl::GL_INT, 8, 0);
         sub.assert_eq(
             webgl::get_error(ctx),
+            webgl::GL_NO_ERROR,
+            "ipointer without VBO and offset == 0 ok",
+        );
+        webgl::vertex_attrib_ipointer(ctx, 1, 2, webgl::GL_INT, 8, 4);
+        sub.assert_eq(
+            webgl::get_error(ctx),
             webgl::GL_INVALID_OPERATION,
-            "ipointer without VBO rejected",
+            "ipointer without VBO and non-zero offset rejected",
         );
 
         let vbo = webgl::create_buffer(ctx);
@@ -617,13 +623,6 @@ fn test_attribs_and_range_draw(t: lit::T&) {
         webgl::draw_range_elements(ctx, webgl::GL_TRIANGLES, 6, 3, 6, webgl::GL_UNSIGNED_SHORT, 0);
         sub.assert_eq(webgl::get_error(ctx), webgl::GL_INVALID_VALUE, "start > end rejected");
 
-        webgl::draw_range_elements(ctx, webgl::GL_TRIANGLES, 0, 5, 64, webgl::GL_UNSIGNED_SHORT, 0);
-        sub.assert_eq(
-            webgl::get_error(ctx),
-            webgl::GL_INVALID_VALUE,
-            "count > max_draw_count rejected",
-        );
-
         webgl::draw_range_elements(ctx, webgl::GL_TRIANGLES, 0, 5, 7, webgl::GL_UNSIGNED_SHORT, 0);
         sub.assert_eq(
             webgl::get_error(ctx),
@@ -636,6 +635,15 @@ fn test_attribs_and_range_draw(t: lit::T&) {
             webgl::get_error(ctx),
             webgl::GL_INVALID_OPERATION,
             "misaligned EBO offset rejected",
+        );
+
+        // Grow EBO so count=64 is in-bounds for the EBO and specifically hits max_draw_count.
+        webgl::buffer_data_alloc(ctx, webgl::GL_ELEMENT_ARRAY_BUFFER, 256, webgl::GL_STATIC_DRAW);
+        webgl::draw_range_elements(ctx, webgl::GL_TRIANGLES, 0, 5, 64, webgl::GL_UNSIGNED_SHORT, 0);
+        sub.assert_eq(
+            webgl::get_error(ctx),
+            webgl::GL_INVALID_VALUE,
+            "count > max_draw_count rejected",
         );
 
         webgl::webgl_destroy_context(ctx);
@@ -658,7 +666,7 @@ fn test_queries_and_sync(t: lit::T&) {
         sub.assert_true(q1 != 0 && q2 != 0, "two queries created");
         sub.assert_eq(q3, 0 as u32, "max_queries ceiling enforced");
         sub.assert_eq(webgl::get_error(ctx), webgl::GL_OUT_OF_MEMORY, "query OOM error");
-        sub.assert_true(webgl::is_query(ctx, q1), "is_query true");
+        sub.assert_false(webgl::is_query(ctx, q1), "is_query false before first begin");
         sub.assert_false(webgl::is_query(ctx, 0), "is_query(0) false");
 
         sub.assert_eq(
@@ -668,6 +676,7 @@ fn test_queries_and_sync(t: lit::T&) {
         );
         webgl::begin_query(ctx, webgl::GL_ANY_SAMPLES_PASSED, q1);
         sub.assert_eq(webgl::get_error(ctx), webgl::GL_NO_ERROR, "begin_query ok");
+        sub.assert_true(webgl::is_query(ctx, q1), "is_query true after begin");
         sub.assert_eq(
             webgl::get_query(ctx, webgl::GL_ANY_SAMPLES_PASSED, webgl::GL_CURRENT_QUERY),
             q1,
@@ -889,10 +898,11 @@ fn test_transform_feedback(t: lit::T&) {
         sub.assert_true(tf1 != 0 && tf2 != 0, "two TFBs created");
         sub.assert_eq(tf3, 0 as u32, "max_tfbs ceiling enforced");
         sub.assert_eq(webgl::get_error(ctx), webgl::GL_OUT_OF_MEMORY, "TFB OOM error");
-        sub.assert_true(webgl::is_transform_feedback(ctx, tf1), "is_transform_feedback true");
+        sub.assert_false(webgl::is_transform_feedback(ctx, tf1), "is_transform_feedback false before first bind");
         sub.assert_false(webgl::is_transform_feedback(ctx, 0), "is_transform_feedback(0) false");
 
         webgl::bind_transform_feedback(ctx, webgl::GL_TRANSFORM_FEEDBACK, tf1);
+        sub.assert_true(webgl::is_transform_feedback(ctx, tf1), "is_transform_feedback true after bind");
         webgl::use_program(ctx, prog);
 
         // Invalid primitive mode and invalid state transitions before begin.

@@ -326,6 +326,8 @@ static void tf_sw_copy_unpacked_rgba_slice0(
 
 static void tf_force_opaque_pack_rgba(
     const BridgeCtx *c,
+    int32_t          x,
+    int32_t          y,
     int32_t          width,
     int32_t          height,
     uint8_t         *dst,
@@ -369,8 +371,16 @@ static void tf_force_opaque_pack_rgba(
         return;
     }
     for (int32_t row = 0; row < height; row++) {
+        int64_t sy = (int64_t)y + (int64_t)row;
+        if (sy < 0 || sy >= (int64_t)c->height) {
+            continue;
+        }
         uint8_t *dst_row = dst + (size_t)(start_off + (uint64_t)(uint32_t)row * row_stride);
         for (int32_t col = 0; col < width; col++) {
+            int64_t sx = (int64_t)x + (int64_t)col;
+            if (sx < 0 || sx >= (int64_t)c->width) {
+                continue;
+            }
             dst_row[(size_t)col * 4u + 3u] = 255u;
         }
     }
@@ -1844,6 +1854,40 @@ void webgl_bridge_invalidate_sub_framebuffer(
     c->gl.glInvalidateSubFramebuffer(target, (WebGlSizei)n, tmp, x, y, width, height);
 }
 
+static void tf_sw_write_read_pixel(
+    uint8_t       *dst_row,
+    int32_t        col,
+    const uint8_t *src_px,
+    uint32_t       format,
+    uint32_t       pixel_type,
+    size_t         bpp,
+    int            force_opaque
+) {
+    uint8_t r = src_px ? src_px[0] : 0u;
+    uint8_t g = src_px ? src_px[1] : 0u;
+    uint8_t b = src_px ? src_px[2] : 0u;
+    uint8_t a = force_opaque ? 255u : (src_px ? src_px[3] : 0u);
+    if (format == WEBGL_GL_RGBA && pixel_type == WEBGL_GL_UNSIGNED_BYTE) {
+        dst_row[(size_t)col * 4u + 0u] = r;
+        dst_row[(size_t)col * 4u + 1u] = g;
+        dst_row[(size_t)col * 4u + 2u] = b;
+        dst_row[(size_t)col * 4u + 3u] = a;
+    } else if (format == WEBGL_GL_RGB && pixel_type == WEBGL_GL_UNSIGNED_BYTE) {
+        dst_row[(size_t)col * 3u + 0u] = r;
+        dst_row[(size_t)col * 3u + 1u] = g;
+        dst_row[(size_t)col * 3u + 2u] = b;
+    } else if (format == WEBGL_GL_RG && pixel_type == WEBGL_GL_UNSIGNED_BYTE) {
+        dst_row[(size_t)col * 2u + 0u] = r;
+        dst_row[(size_t)col * 2u + 1u] = g;
+    } else if (format == WEBGL_GL_RED && pixel_type == WEBGL_GL_UNSIGNED_BYTE) {
+        dst_row[(size_t)col] = r;
+    } else if (format == WEBGL_GL_ALPHA && pixel_type == WEBGL_GL_UNSIGNED_BYTE) {
+        dst_row[(size_t)col] = a;
+    } else {
+        memset(dst_row + (size_t)col * bpp, 0, bpp);
+    }
+}
+
 static void tf_sw_pack_read_pixels(
     BridgeCtx *c,
     int32_t    x,
@@ -1855,22 +1899,45 @@ static void tf_sw_pack_read_pixels(
     uint8_t   *dst,
     size_t     dst_len
 ) {
-    if (!dst || width <= 0 || height <= 0 || x < 0 || y < 0) {
+    if (!dst || width <= 0 || height <= 0) {
         return;
     }
     size_t bpp = webgl_internal_tex_bpp(format, pixel_type);
     if (bpp == 0) {
         return;
     }
-    size_t align = (c->pack_alignment > 0) ? (size_t)c->pack_alignment : 4u;
-    size_t row_pixels = (c->pack_row_length > 0) ? (size_t)c->pack_row_length : (size_t)width;
-    size_t row_raw = (size_t)width * bpp;
-    size_t row_stride = ((row_pixels * bpp + align - 1u) / align) * align;
-    size_t skip_rows = (c->pack_skip_rows > 0) ? (size_t)c->pack_skip_rows : 0u;
-    size_t skip_px = (c->pack_skip_pixels > 0) ? (size_t)c->pack_skip_pixels : 0u;
-    uint64_t start_off = (uint64_t)skip_rows * (uint64_t)row_stride + (uint64_t)skip_px * (uint64_t)bpp;
-    uint64_t req = start_off + (uint64_t)(height - 1) * (uint64_t)row_stride + (uint64_t)row_raw;
-    if (req > (uint64_t)dst_len) {
+    uint64_t align = (c->pack_alignment > 0) ? (uint64_t)(uint32_t)c->pack_alignment : 4u;
+    uint64_t row_pixels = (c->pack_row_length > 0)
+        ? (uint64_t)(uint32_t)c->pack_row_length : (uint64_t)(uint32_t)width;
+    uint64_t row_raw = (uint64_t)(uint32_t)width * (uint64_t)bpp;
+    if (row_pixels > (uint64_t)dst_len / (uint64_t)bpp) {
+        return;
+    }
+    uint64_t row_unaligned = row_pixels * (uint64_t)bpp;
+    if (row_unaligned > UINT64_MAX - align) {
+        return;
+    }
+    uint64_t row_stride = ((row_unaligned + align - 1u) / align) * align;
+    if (row_stride == 0) {
+        return;
+    }
+    uint64_t skip_rows = (c->pack_skip_rows > 0) ? (uint64_t)(uint32_t)c->pack_skip_rows : 0u;
+    uint64_t skip_px = (c->pack_skip_pixels > 0) ? (uint64_t)(uint32_t)c->pack_skip_pixels : 0u;
+    if (skip_rows > (uint64_t)dst_len / row_stride || skip_px > (uint64_t)dst_len / (uint64_t)bpp) {
+        return;
+    }
+    uint64_t skip_rows_bytes = skip_rows * row_stride;
+    uint64_t skip_px_bytes = skip_px * (uint64_t)bpp;
+    if (skip_rows_bytes > (uint64_t)dst_len || skip_px_bytes > (uint64_t)dst_len - skip_rows_bytes) {
+        return;
+    }
+    uint64_t start_off = skip_rows_bytes + skip_px_bytes;
+    uint64_t rem = (uint64_t)dst_len - start_off;
+    if (height > 1 && (uint64_t)(uint32_t)(height - 1) > rem / row_stride) {
+        return;
+    }
+    uint64_t last_y_off = (uint64_t)(uint32_t)(height - 1) * row_stride;
+    if (last_y_off > rem || row_raw > rem - last_y_off) {
         return;
     }
 
@@ -1880,52 +1947,23 @@ static void tf_sw_pack_read_pixels(
     if (!tf_resolve_read_rgba(c, &src_rgba, &src_w, &src_h)) {
         return;
     }
-    if ((int64_t)x > (int64_t)src_w || (int64_t)width > (int64_t)src_w - (int64_t)x ||
-        (int64_t)y > (int64_t)src_h || (int64_t)height > (int64_t)src_h - (int64_t)y) {
-        return;
-    }
 
     int force_opaque = (c->bound_read_fbo == 0 && (c->attr_flags & WEBGL_ATTR_ALPHA) == 0);
     for (int32_t row = 0; row < height; row++) {
-        uint8_t *dst_row = dst + (size_t)start_off + (size_t)row * row_stride;
-        if (!src_rgba) {
-            memset(dst_row, 0, row_raw);
-            if (force_opaque && format == WEBGL_GL_RGBA && pixel_type == WEBGL_GL_UNSIGNED_BYTE) {
-                for (int32_t col = 0; col < width; col++) {
-                    dst_row[(size_t)col * 4u + 3u] = 255u;
-                }
-            }
+        int64_t sy = (int64_t)y + (int64_t)row;
+        if (sy < 0 || sy >= (int64_t)src_h) {
             continue;
         }
-        const uint8_t *src_row = src_rgba + ((size_t)(y + row) * (size_t)src_w + (size_t)x) * 4u;
-        if (format == WEBGL_GL_RGBA && pixel_type == WEBGL_GL_UNSIGNED_BYTE) {
-            memcpy(dst_row, src_row, row_raw);
-            if (force_opaque) {
-                for (int32_t col = 0; col < width; col++) {
-                    dst_row[(size_t)col * 4u + 3u] = 255u;
-                }
+        uint8_t *dst_row = dst + (size_t)(start_off + (uint64_t)(uint32_t)row * row_stride);
+        for (int32_t col = 0; col < width; col++) {
+            int64_t sx = (int64_t)x + (int64_t)col;
+            if (sx < 0 || sx >= (int64_t)src_w) {
+                continue;
             }
-        } else if (format == WEBGL_GL_RGB && pixel_type == WEBGL_GL_UNSIGNED_BYTE) {
-            for (int32_t col = 0; col < width; col++) {
-                dst_row[(size_t)col * 3u + 0] = src_row[(size_t)col * 4u + 0];
-                dst_row[(size_t)col * 3u + 1] = src_row[(size_t)col * 4u + 1];
-                dst_row[(size_t)col * 3u + 2] = src_row[(size_t)col * 4u + 2];
-            }
-        } else if (format == WEBGL_GL_RG && pixel_type == WEBGL_GL_UNSIGNED_BYTE) {
-            for (int32_t col = 0; col < width; col++) {
-                dst_row[(size_t)col * 2u + 0] = src_row[(size_t)col * 4u + 0];
-                dst_row[(size_t)col * 2u + 1] = src_row[(size_t)col * 4u + 1];
-            }
-        } else if (format == WEBGL_GL_RED && pixel_type == WEBGL_GL_UNSIGNED_BYTE) {
-            for (int32_t col = 0; col < width; col++) {
-                dst_row[(size_t)col] = src_row[(size_t)col * 4u + 0];
-            }
-        } else if (format == WEBGL_GL_ALPHA && pixel_type == WEBGL_GL_UNSIGNED_BYTE) {
-            for (int32_t col = 0; col < width; col++) {
-                dst_row[(size_t)col] = force_opaque ? 255u : src_row[(size_t)col * 4u + 3];
-            }
-        } else {
-            memset(dst_row, 0, row_raw);
+            const uint8_t *src_px = src_rgba
+                ? (src_rgba + ((size_t)sy * (size_t)src_w + (size_t)sx) * 4u)
+                : NULL;
+            tf_sw_write_read_pixel(dst_row, col, src_px, format, pixel_type, bpp, force_opaque);
         }
     }
 }
@@ -1952,7 +1990,7 @@ void webgl_bridge_read_pixels(
         c->gl.glFinish();
         c->gl.glReadPixels(x, y, width, height, format, pixel_type, dst.data);
         if (force_opaque && format == WEBGL_GL_RGBA && pixel_type == WEBGL_GL_UNSIGNED_BYTE) {
-            tf_force_opaque_pack_rgba(c, width, height, dst.data, (size_t)dst.len);
+            tf_force_opaque_pack_rgba(c, x, y, width, height, dst.data, (size_t)dst.len);
         }
         return;
     }

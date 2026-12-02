@@ -69,6 +69,29 @@ deterministic software backend when ANGLE shared libraries are unavailable.
 6. `tests/webgl_extensions_hardening_test.goose` — `WebGlContextAttributes`, MSAA default FBO,
    `webgl_end_frame`, CPU unpack transforms, feedback-loop/EBO sandbox checks, and extensions
    on both `SoftwareNull` and live ANGLE GPU.
+7. `tests/webgl_conformance_stand_test.goose` — native Goose LIT WebGL 1.0/2.0 conformance
+   stand modeled on Khronos CTS & dEQP edge cases on `SoftwareNull` and live ANGLE GPU.
+
+## Conformance & Diagnostic Stands
+
+- **Capability Report (`webglreport`-style)**: [`tools/cts/webgl_report.goose`](tools/cts/webgl_report.goose)
+  initializes `AutoAngle` (default `vendor/angle`) and prints backend, GL/unmasked driver strings,
+  context attributes, WebGL 1.0/2.0 limits, shader precision formats, and supported extensions:
+  ```bash
+  just report
+  ```
+- **Khronos WebGL 1.0 & 2.0 CTS Runner**: [`tools/cts/run_khronos_cts.mjs`](tools/cts/run_khronos_cts.mjs),
+  [`tools/cts/webgl_cts_host.goose`](tools/cts/webgl_cts_host.goose), and
+  [`tools/cts/cts_suite_list.json`](tools/cts/cts_suite_list.json) sparse-checkout the official
+  Khronos WebGL CTS into gitignored `vendor/webgl-cts/`, build the persistent Goose command host
+  (`bin/webgl_cts_host`), and execute unmodified Khronos `.html` conformance tests directly
+  against `goose-webgl` + live ANGLE (supports Node.js or Bun):
+  ```bash
+  just cts                # run curated WebGL 1.0 & 2.0 CTS manifest (100 tests)
+  just cts-webgl1         # run WebGL 1.0 CTS subset
+  just cts-webgl2         # run WebGL 2.0 CTS subset
+  just cts samplers       # filter by substring (also searches full vendor/webgl-cts tree)
+  ```
 
 ## Verification
 

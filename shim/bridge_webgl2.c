@@ -13,6 +13,7 @@
 #define W2_GL_ACTIVE_UNIFORMS                           0x8B86u
 #define W2_GL_ACTIVE_UNIFORM_BLOCKS                     0x8A36u
 #define W2_GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT           0x8A34u
+#define W2_GL_TRANSFORM_FEEDBACK_VARYINGS               0x8C83u
 
 #define W2_GL_UNIFORM_TYPE                              0x8A37u
 #define W2_GL_UNIFORM_SIZE                              0x8A38u
@@ -1243,10 +1244,16 @@ int32_t webgl_bridge_get_frag_data_location(uint32_t handle, uint32_t prog_id, W
 
 void webgl_bridge_vertex_attrib_divisor(uint32_t handle, uint32_t index, uint32_t divisor) {
     BridgeCtx *c = webgl_internal_lookup_ctx(handle);
-    if (!c || !webgl_internal_is_angle_ctx(c) || !c->gl.glVertexAttribDivisor) {
+    if (!c || !webgl_internal_is_angle_ctx(c)) {
         return;
     }
-    c->gl.glVertexAttribDivisor(index, divisor);
+    if (c->backend_kind == WEBGL_ACTIVE_ANGLE_GLES2 && c->gl.glVertexAttribDivisorANGLE) {
+        c->gl.glVertexAttribDivisorANGLE(index, divisor);
+        return;
+    }
+    if (c->gl.glVertexAttribDivisor) {
+        c->gl.glVertexAttribDivisor(index, divisor);
+    }
 }
 
 void webgl_bridge_vertex_attrib_ipointer(
@@ -1706,6 +1713,23 @@ int32_t webgl_bridge_transform_feedback_varyings(
     return 1;
 }
 
+int32_t webgl_bridge_program_tf_varying_count(uint32_t handle, uint32_t prog_id) {
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
+    if (!c || prog_id == 0) {
+        return 0;
+    }
+    if (webgl_internal_is_angle_ctx(c)) {
+        WebGlInt cnt = 0;
+        c->gl.glGetProgramiv(prog_id, W2_GL_TRANSFORM_FEEDBACK_VARYINGS, &cnt);
+        return cnt > 0 ? (int32_t)cnt : 0;
+    }
+    SwProgram *pr = webgl_internal_sw_find_program(c, prog_id);
+    if (!pr || !pr->link_ok) {
+        return 0;
+    }
+    return (int32_t)pr->tf_varying_count;
+}
+
 int32_t webgl_bridge_get_transform_feedback_varying(
     uint32_t     handle,
     uint32_t     prog_id,
@@ -1722,6 +1746,11 @@ int32_t webgl_bridge_get_transform_feedback_varying(
     }
     if (webgl_internal_is_angle_ctx(c)) {
         if (!c->gl.glGetTransformFeedbackVarying) {
+            return -1;
+        }
+        WebGlInt num_v = 0;
+        c->gl.glGetProgramiv(prog_id, W2_GL_TRANSFORM_FEEDBACK_VARYINGS, &num_v);
+        if (num_v <= 0 || index >= (uint32_t)num_v) {
             return -1;
         }
         if (dst_name.len == 0) {

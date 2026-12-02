@@ -9,6 +9,7 @@ namespace webgl;
 import .constants;
 
 const WEBGL_HANDLE_NONE:          u32 = 0;
+const WEBGL_FOREIGN_HANDLE:       u32 = 0xDEAD0002;
 const WEBGL_MAX_TEX_UNITS:        u32 = 32;
 const WEBGL_MAX_VERTEX_ATTRIBS:   u32 = 16;
 const WEBGL_MAX_DRAW_BUFFERS:     u32 = 16;
@@ -100,38 +101,42 @@ struct BufferSlot {
     target:             u32  = 0,
     usage:              u32  = GL_STATIC_DRAW,
     byte_len:           u64  = 0,
+    ever_bound:         bool = false,
     ever_bound_element: bool = false,
     ever_bound_other:   bool = false,
+    delete_pending:     bool = false,
 }
 
 struct TextureSlot {
-    alive:            bool    = false,
-    generation:       u32     = 1,
-    native_id:        u32     = 0,
-    target:           u32     = 0,
-    width:            u32     = 0,
-    height:           u32     = 0,
-    depth:            u32     = 1,
-    internal_format:  u32     = GL_RGBA,
-    bpp:              u64     = 0,
-    byte_len:         u64     = 0,
-    min_filter:       u32     = GL_NEAREST_MIPMAP_LINEAR,
-    mag_filter:       u32     = GL_LINEAR,
-    wrap_s:           u32     = GL_REPEAT,
-    wrap_t:           u32     = GL_REPEAT,
-    wrap_r:           u32     = GL_REPEAT,
-    base_level:       i32     = 0,
-    max_level:        i32     = 1000,
-    min_lod:          f32     = -1000.0,
-    max_lod:          f32     = 1000.0,
-    compare_mode:     u32     = GL_NONE,
-    compare_func:     u32     = GL_LEQUAL,
-    max_anisotropy:   f32     = 1.0,
-    immutable:        bool    = false,
-    levels:           u32     = 0,
-    has_mipmaps:      bool    = false,
-    face_bytes:       u64[6]  = [0; 6],
-    face_level_bytes: u64[96] = [0; 96],
+    alive:               bool    = false,
+    generation:          u32     = 1,
+    native_id:           u32     = 0,
+    target:              u32     = 0,
+    width:               u32     = 0,
+    height:              u32     = 0,
+    depth:               u32     = 1,
+    internal_format:     u32     = GL_RGBA,
+    bpp:                 u64     = 0,
+    byte_len:            u64     = 0,
+    min_filter:          u32     = GL_NEAREST_MIPMAP_LINEAR,
+    mag_filter:          u32     = GL_LINEAR,
+    wrap_s:              u32     = GL_REPEAT,
+    wrap_t:              u32     = GL_REPEAT,
+    wrap_r:              u32     = GL_REPEAT,
+    base_level:          i32     = 0,
+    max_level:           i32     = 1000,
+    min_lod:             f32     = -1000.0,
+    max_lod:             f32     = 1000.0,
+    compare_mode:        u32     = GL_NONE,
+    compare_func:        u32     = GL_LEQUAL,
+    max_anisotropy:      f32     = 1.0,
+    immutable:           bool    = false,
+    ever_bound:          bool    = false,
+    levels:              u32     = 0,
+    defined_levels_mask: u32     = 0,
+    has_mipmaps:         bool    = false,
+    face_bytes:          u64[6]  = [0; 6],
+    face_level_bytes:    u64[96] = [0; 96],
 }
 
 struct ShaderSlot {
@@ -143,6 +148,7 @@ struct ShaderSlot {
     compiled:       bool = false,
     compile_ok:     bool = false,
     attached_count: u32  = 0,
+    delete_pending: bool = false,
 }
 
 struct ProgramSlot {
@@ -155,6 +161,7 @@ struct ProgramSlot {
     link_ok:          bool = false,
     validated:        bool = false,
     validate_ok:      bool = false,
+    delete_pending:   bool = false,
     tf_buffer_mode:   u32  = GL_INTERLEAVED_ATTRIBS,
     tf_varying_count: u32  = 0,
 }
@@ -163,6 +170,7 @@ struct VaoSlot {
     alive:                bool                  = false,
     generation:           u32                   = 1,
     native_id:            u32                   = 0,
+    ever_bound:           bool                  = false,
     element_array_buffer: u32                   = 0,
     enabled_attrib_mask:  u32                   = 0,
     attribs:              VertexAttribState[16] = [VertexAttribState { .. }; 16],
@@ -172,6 +180,7 @@ struct FboSlot {
     alive:                bool     = false,
     generation:           u32      = 1,
     native_id:            u32      = 0,
+    ever_bound:           bool     = false,
     color_tex:            u32      = 0,
     color_attachments:    u32[16]  = [0; 16],
     color_is_rbo:         bool[16] = [false; 16],
@@ -207,6 +216,7 @@ struct RboSlot {
     alive:           bool = false,
     generation:      u32  = 1,
     native_id:       u32  = 0,
+    ever_bound:      bool = false,
     internal_format: u32  = GL_RGBA4,
     width:           u32  = 0,
     height:          u32  = 0,
@@ -231,29 +241,33 @@ struct SamplerSlot {
 }
 
 struct QuerySlot {
-    alive:      bool = false,
-    generation: u32  = 1,
-    native_id:  u32  = 0,
-    target:     u32  = 0,
-    active:     bool = false,
-    available:  bool = false,
-    result:     u32  = 0,
-    result_u64: u64  = 0,
+    alive:       bool = false,
+    generation:  u32  = 1,
+    native_id:   u32  = 0,
+    ever_bound:  bool = false,
+    target:      u32  = 0,
+    active:      bool = false,
+    available:   bool = false,
+    ended_epoch: u64  = 0,
+    result:      u32  = 0,
+    result_u64:  u64  = 0,
 }
 
 struct SyncSlot {
-    alive:      bool = false,
-    generation: u32  = 1,
-    native_id:  u32  = 0,
-    condition:  u32  = GL_SYNC_GPU_COMMANDS_COMPLETE,
-    flags:      u32  = 0,
-    status:     u32  = GL_UNSIGNALED,
+    alive:         bool = false,
+    generation:    u32  = 1,
+    native_id:     u32  = 0,
+    condition:     u32  = GL_SYNC_GPU_COMMANDS_COMPLETE,
+    flags:         u32  = 0,
+    status:        u32  = GL_UNSIGNALED,
+    created_epoch: u64  = 0,
 }
 
 struct TransformFeedbackSlot {
     alive:          bool    = false,
     generation:     u32     = 1,
     native_id:      u32     = 0,
+    ever_bound:     bool    = false,
     active:         bool    = false,
     paused:         bool    = false,
     primitive_mode: u32     = 0,
@@ -267,6 +281,11 @@ root struct WebGlContext {
     context_lost:               bool                   = false,
     context_lost_error_pending: bool                   = false,
     native_handle:              u32                    = 0,
+    webgl_version:              u32                    = 2,
+    last_query_ok:              bool                   = true,
+    defer_async_queries:        bool                   = false,
+    event_loop_epoch:           u64                    = 1,
+    max_color_attachments:      u32                    = 8,
     requested_backend:          WebGlBackend           = WebGlBackend.AutoAngle,
     requested_platform:         WebGlAnglePlatform     = WebGlAnglePlatform.Auto,
     active_backend:             WebGlActiveBackend     = WebGlActiveBackend.None,
@@ -279,15 +298,22 @@ root struct WebGlContext {
     framebuffer_bytes:          u64                    = 0,
     last_error:                 u32                    = GL_NO_ERROR,
 
-    ext_anisotropic:             bool = false,
-    ext_debug_renderer_info:     bool = false,
-    ext_lose_context:            bool = false,
-    ext_parallel_shader_compile: bool = false,
-    ext_multi_draw:              bool = false,
-    ext_disjoint_timer_query:    bool = false,
-    ext_color_buffer_float:      bool = false,
-    ext_color_buffer_half_float: bool = false,
-    ext_texture_float_linear:    bool = false,
+    ext_anisotropic:              bool = false,
+    ext_debug_renderer_info:      bool = false,
+    ext_lose_context:             bool = false,
+    ext_parallel_shader_compile:  bool = false,
+    ext_multi_draw:               bool = false,
+    ext_disjoint_timer_query:     bool = false,
+    ext_color_buffer_float:       bool = false,
+    ext_color_buffer_half_float:  bool = false,
+    ext_texture_float_linear:     bool = false,
+    ext_oes_vao:                  bool = false,
+    ext_standard_derivatives:     bool = false,
+    ext_instanced_arrays:         bool = false,
+    ext_oes_texture_half_float:   bool = false,
+    ext_oes_texture_float:        bool = false,
+    ext_webgl_color_buffer_float: bool = false,
+    ext_float_blend:              bool = false,
 
     live_buffers:  u32 = 0,
     live_textures: u32 = 0,
@@ -409,21 +435,24 @@ root struct WebGlContext {
         GL_NONE,
     ],
 
-    active_tex_unit:                 u32 = 0,
-    bound_array_buffer:              u32 = 0,
-    bound_element_array_buffer:      u32 = 0,
-    bound_uniform_buffer:            u32 = 0,
-    bound_copy_read_buffer:          u32 = 0,
-    bound_copy_write_buffer:         u32 = 0,
-    bound_pixel_pack_buffer:         u32 = 0,
-    bound_pixel_unpack_buffer:       u32 = 0,
-    bound_transform_feedback_buffer: u32 = 0,
-    bound_program:                   u32 = 0,
-    bound_vao:                       u32 = 0,
-    bound_draw_fbo:                  u32 = 0,
-    bound_read_fbo:                  u32 = 0,
-    bound_rbo:                       u32 = 0,
-    bound_tfb:                       u32 = 0,
+    active_tex_unit:                 u32  = 0,
+    bound_array_buffer:              u32  = 0,
+    bound_element_array_buffer:      u32  = 0,
+    bound_uniform_buffer:            u32  = 0,
+    bound_copy_read_buffer:          u32  = 0,
+    bound_copy_write_buffer:         u32  = 0,
+    bound_pixel_pack_buffer:         u32  = 0,
+    bound_pixel_unpack_buffer:       u32  = 0,
+    bound_transform_feedback_buffer: u32  = 0,
+    bound_program:                   u32  = 0,
+    bound_vao:                       u32  = 0,
+    bound_draw_fbo:                  u32  = 0,
+    bound_read_fbo:                  u32  = 0,
+    bound_rbo:                       u32  = 0,
+    bound_tfb:                       u32  = 0,
+    default_tfb_active:              bool = false,
+    default_tfb_paused:              bool = false,
+    default_tfb_primitive_mode:      u32  = 0,
 
     active_query_any_samples:              u32 = 0,
     active_query_any_samples_conservative: u32 = 0,
@@ -512,8 +541,19 @@ fn context_ready(ctx: WebGlContext&) -> bool {
 }
 
 fn is_webgl2_context(ctx: WebGlContext&) -> bool {
-    return ctx.active_backend == WebGlActiveBackend.AngleGles3 ||
-        ctx.active_backend == WebGlActiveBackend.SoftwareNull;
+    return ctx.webgl_version >= 2 &&
+        (ctx.active_backend == WebGlActiveBackend.AngleGles3 ||
+            ctx.active_backend == WebGlActiveBackend.SoftwareNull);
+}
+
+fn is_same_ctx_deleted_handle(handle: u32, table_len: i64) -> bool {
+    guard handle != WEBGL_HANDLE_NONE && handle != WEBGL_FOREIGN_HANDLE else { return false; }
+    let idx, gen, ok = decode_handle(handle);
+    return ok && idx >= 0 && idx < table_len && gen < 0x8000;
+}
+
+fn is_power_of_two(v: i32) -> bool {
+    return v > 0 && ((v as u32) & ((v as u32) - 1)) == 0;
 }
 
 fn webgl_angle_platform_name(p: WebGlAnglePlatform) -> const u8[:] {
@@ -552,6 +592,14 @@ fn webgl_active_backend_name(b: WebGlActiveBackend) -> const u8[:] {
 // ---- Handle lookup helpers -------------------------------------------------
 
 fn lookup_buffer(ctx: WebGlContext&, handle: u32) -> i64, bool {
+    let idx, gen, ok = decode_handle(handle);
+    guard ok && idx >= 0 && idx < ctx.buffers.len else { return -1, false; }
+    let slot .= ctx.buffers[idx];
+    guard slot.alive && !slot.delete_pending && slot.generation == gen else { return -1, false; }
+    return idx, true;
+}
+
+fn lookup_buffer_retained(ctx: WebGlContext&, handle: u32) -> i64, bool {
     let idx, gen, ok = decode_handle(handle);
     guard ok && idx >= 0 && idx < ctx.buffers.len else { return -1, false; }
     let slot .= ctx.buffers[idx];
@@ -712,10 +760,46 @@ fn is_valid_fbo_target(target: u32) -> bool {
     return target == GL_FRAMEBUFFER || target == GL_DRAW_FRAMEBUFFER || target == GL_READ_FRAMEBUFFER;
 }
 
+fn is_valid_fbo_target_for_ctx(ctx: WebGlContext&, target: u32) -> bool {
+    if target == GL_FRAMEBUFFER { return true; }
+    if !is_webgl2_context(ctx) { return false; }
+    return target == GL_DRAW_FRAMEBUFFER || target == GL_READ_FRAMEBUFFER;
+}
+
 fn is_valid_fbo_attachment(att: u32) -> bool {
     return (att >= GL_COLOR_ATTACHMENT0 && att <= GL_COLOR_ATTACHMENT15) ||
         att == GL_DEPTH_ATTACHMENT || att == GL_STENCIL_ATTACHMENT ||
         att == GL_DEPTH_STENCIL_ATTACHMENT;
+}
+
+fn is_valid_fbo_attachment_for_ctx(ctx: WebGlContext&, att: u32) -> bool {
+    if att == GL_COLOR_ATTACHMENT0 || att == GL_DEPTH_ATTACHMENT ||
+        att == GL_STENCIL_ATTACHMENT || att == GL_DEPTH_STENCIL_ATTACHMENT {
+        return true;
+    }
+    if !is_webgl2_context(ctx) { return false; }
+    let max_att = if ctx.max_color_attachments > 0 { ctx.max_color_attachments } else { 1 };
+    return att > GL_COLOR_ATTACHMENT0 && att < GL_COLOR_ATTACHMENT0 + max_att;
+}
+
+fn is_valid_buffer_target_for_ctx(ctx: WebGlContext&, target: u32) -> bool {
+    if target == GL_ARRAY_BUFFER || target == GL_ELEMENT_ARRAY_BUFFER { return true; }
+    if !is_webgl2_context(ctx) { return false; }
+    return is_valid_buffer_target(target);
+}
+
+fn is_valid_texture_target_for_ctx(ctx: WebGlContext&, target: u32) -> bool {
+    if target == GL_TEXTURE_2D || target == GL_TEXTURE_CUBE_MAP { return true; }
+    if !is_webgl2_context(ctx) { return false; }
+    return target == GL_TEXTURE_3D || target == GL_TEXTURE_2D_ARRAY;
+}
+
+fn is_tfb_active_unpaused(ctx: WebGlContext&) -> bool {
+    if ctx.bound_tfb == WEBGL_HANDLE_NONE {
+        return ctx.default_tfb_active && !ctx.default_tfb_paused;
+    }
+    let tidx, tok = lookup_tfb(ctx, ctx.bound_tfb);
+    return tok && ctx.tfbs[tidx].active && !ctx.tfbs[tidx].paused;
 }
 
 fn is_valid_blend_factor(f: u32) -> bool {
@@ -844,7 +928,7 @@ fn sized_format_bpp_large(fmt: u32) -> u64 {
         fmt == GL_RGBA8I || fmt == GL_RGBA8UI || fmt == GL_RGB10_A2 || fmt == GL_RGB10_A2UI ||
         fmt == GL_R11F_G11F_B10F || fmt == GL_RGB9_E5 || fmt == GL_RG16F || fmt == GL_RG16I ||
         fmt == GL_RG16UI || fmt == GL_R32F || fmt == GL_R32I || fmt == GL_R32UI ||
-        fmt == GL_DEPTH_COMPONENT32F || fmt == GL_DEPTH24_STENCIL8 {
+        fmt == GL_DEPTH_COMPONENT32F || fmt == GL_DEPTH24_STENCIL8 || fmt == GL_DEPTH_STENCIL {
         return 4;
     }
     if fmt == GL_RGB16F || fmt == GL_RGB16I || fmt == GL_RGB16UI {

@@ -183,6 +183,11 @@ extern fn native_get_transform_feedback_varying(
     out_type: u32&,
     dst_name: u8[:],
 ) -> i32 = "webgl_bridge_get_transform_feedback_varying";
+extern fn native_program_tf_varying_count(
+    handle:  u32,
+    prog_id: u32,
+) -> i32 = "webgl_bridge_program_tf_varying_count";
+extern fn native_w2_flush(handle: u32) = "webgl_bridge_flush";
 
 // ---- Local validation & packing helpers ------------------------------------
 
@@ -217,7 +222,9 @@ fn is_valid_tf_primitive_mode(mode: u32) -> bool {
 }
 
 fn tfb_is_currently_active(ctx: WebGlContext&) -> bool {
-    guard ctx.bound_tfb != WEBGL_HANDLE_NONE else { return false; }
+    if ctx.bound_tfb == WEBGL_HANDLE_NONE {
+        return ctx.default_tfb_active;
+    }
     let tidx, tok = lookup_tfb(ctx, ctx.bound_tfb);
     return tok && ctx.tfbs[tidx].active;
 }
@@ -236,6 +243,7 @@ fn validate_indexed_buffer_handle(ctx: WebGlContext&, target: u32, buffer: u32) 
         record_gl_error(ctx, GL_INVALID_OPERATION);
         return 0, false;
     }
+    slot.ever_bound = true;
     slot.ever_bound_other = true;
     if slot.target == 0 {
         slot.target = target;
@@ -260,18 +268,27 @@ fn store_indexed_binding(
         return;
     }
     ctx.bound_transform_feedback_buffer = buffer;
+    var old_buf: u32 = 0;
     if ctx.bound_tfb != WEBGL_HANDLE_NONE {
         let tidx, tok = lookup_tfb(ctx, ctx.bound_tfb);
         if tok {
+            old_buf = ctx.tfbs[tidx].buffers[i];
             ctx.tfbs[tidx].buffers[i] = buffer;
             ctx.tfbs[tidx].buffer_offsets[i] = offset;
             ctx.tfbs[tidx].buffer_sizes[i] = size;
+            if old_buf != 0 && old_buf != buffer {
+                maybe_finalize_deleted_buffer(ctx, old_buf);
+            }
             return;
         }
     }
+    old_buf = ctx.indexed_tfb_buffers[i];
     ctx.indexed_tfb_buffers[i] = buffer;
     ctx.indexed_tfb_offsets[i] = offset;
     ctx.indexed_tfb_sizes[i] = size;
+    if old_buf != 0 && old_buf != buffer {
+        maybe_finalize_deleted_buffer(ctx, old_buf);
+    }
 }
 
 fn has_embedded_nul(s: const u8[:]) -> bool {
@@ -371,6 +388,10 @@ fn get_buffer_sub_data(
         record_gl_error(ctx, GL_INVALID_ENUM);
         return false;
     }
+    if target == GL_TRANSFORM_FEEDBACK_BUFFER && tfb_is_currently_active(ctx) {
+        record_gl_error(ctx, GL_INVALID_OPERATION);
+        return false;
+    }
     let idx, ok = lookup_buffer(ctx, bound_buffer_for_target(ctx, target));
     guard ok else {
         record_gl_error(ctx, GL_INVALID_OPERATION);
@@ -467,30 +488,53 @@ fn bind_buffer_range(
     native_bind_buffer_range(ctx.native_handle, target, index, nid, offset, size);
 }
 
+fn resolve_retained_buffer_handle(ctx: WebGlContext&, h: u32) -> i64 {
+    if h == WEBGL_HANDLE_NONE { return 0; }
+    let _, ok = lookup_buffer_retained(ctx, h);
+    return if ok { h } else { 0 };
+}
+
 fn read_tfb_indexed_param(ctx: WebGlContext&, target: u32, idx: i64) -> i64 {
     if ctx.bound_tfb != WEBGL_HANDLE_NONE {
         let tidx, tok = lookup_tfb(ctx, ctx.bound_tfb);
         if tok {
             let tf .= ctx.tfbs[tidx];
-            if target == GL_TRANSFORM_FEEDBACK_BUFFER_BINDING { return tf.buffers[idx]; }
+            if target == GL_TRANSFORM_FEEDBACK_BUFFER_BINDING {
+                return resolve_retained_buffer_handle(ctx, tf.buffers[idx]);
+            }
             if target == GL_TRANSFORM_FEEDBACK_BUFFER_START { return tf.buffer_offsets[idx] as! i64; }
             return tf.buffer_sizes[idx] as! i64;
         }
     }
-    if target == GL_TRANSFORM_FEEDBACK_BUFFER_BINDING { return ctx.indexed_tfb_buffers[idx]; }
+    if target == GL_TRANSFORM_FEEDBACK_BUFFER_BINDING {
+        return resolve_retained_buffer_handle(ctx, ctx.indexed_tfb_buffers[idx]);
+    }
     if target == GL_TRANSFORM_FEEDBACK_BUFFER_START { return ctx.indexed_tfb_offsets[idx] as! i64; }
     return ctx.indexed_tfb_sizes[idx] as! i64;
 }
 
 fn get_indexed_parameter(ctx: WebGlContext&, target: u32, index: u32) -> i64 {
-    guard context_ready(ctx) else { return 0; }
-    guard require_webgl2(ctx) else { return 0; }
+    ctx.last_query_ok = true;
+    guard context_ready(ctx) else {
+        ctx.last_query_ok = false;
+        return 0;
+    }
+    guard require_webgl2(ctx) else {
+        ctx.last_query_ok = false;
+        return 0;
+    }
     guard index < WEBGL_MAX_INDEXED_BINDINGS else {
         record_gl_error(ctx, GL_INVALID_VALUE);
+        ctx.last_query_ok = false;
         return 0;
     }
     let idx = index as i64;
-    if target == GL_UNIFORM_BUFFER_BINDING { return ctx.indexed_ubo_buffers[idx]; }
+    if target == GL_UNIFORM_BUFFER_BINDING {
+        let h = ctx.indexed_ubo_buffers[idx];
+        if h == WEBGL_HANDLE_NONE { return 0; }
+        let _, ok = lookup_buffer(ctx, h);
+        return if ok { h } else { 0 };
+    }
     if target == GL_UNIFORM_BUFFER_START { return ctx.indexed_ubo_offsets[idx] as! i64; }
     if target == GL_UNIFORM_BUFFER_SIZE { return ctx.indexed_ubo_sizes[idx] as! i64; }
     if target == GL_TRANSFORM_FEEDBACK_BUFFER_BINDING ||
@@ -499,6 +543,7 @@ fn get_indexed_parameter(ctx: WebGlContext&, target: u32, index: u32) -> i64 {
         return read_tfb_indexed_param(ctx, target, idx);
     }
     record_gl_error(ctx, GL_INVALID_ENUM);
+    ctx.last_query_ok = false;
     return 0;
 }
 
@@ -613,15 +658,24 @@ fn get_active_uniform_block_parameter(
     block_index: u32,
     pname:       u32,
 ) -> i32 {
-    guard context_ready(ctx) else { return 0; }
-    guard require_webgl2(ctx) else { return 0; }
+    ctx.last_query_ok = true;
+    guard context_ready(ctx) else {
+        ctx.last_query_ok = false;
+        return 0;
+    }
+    guard require_webgl2(ctx) else {
+        ctx.last_query_ok = false;
+        return 0;
+    }
     guard is_valid_ubo_scalar_pname(pname) else {
         record_gl_error(ctx, GL_INVALID_ENUM);
+        ctx.last_query_ok = false;
         return 0;
     }
     let pidx, ok = lookup_program(ctx, program);
     guard ok && ctx.programs[pidx].link_ok else {
         record_gl_error(ctx, GL_INVALID_OPERATION);
+        ctx.last_query_ok = false;
         return 0;
     }
     var val: i32 = 0;
@@ -634,6 +688,7 @@ fn get_active_uniform_block_parameter(
     );
     guard res != 0 else {
         record_gl_error(ctx, GL_INVALID_VALUE);
+        ctx.last_query_ok = false;
         return 0;
     }
     return val;
@@ -740,7 +795,10 @@ fn get_frag_data_location(ctx: WebGlContext&, program: u32, name: const u8[:]) -
 
 fn vertex_attrib_divisor(ctx: WebGlContext&, index: u32, divisor: u32) {
     guard context_ready(ctx) else { return; }
-    guard require_webgl2(ctx) else { return; }
+    guard is_webgl2_context(ctx) || ctx.ext_instanced_arrays else {
+        record_gl_error(ctx, GL_INVALID_OPERATION);
+        return;
+    }
     guard index < WEBGL_MAX_VERTEX_ATTRIBS else {
         record_gl_error(ctx, GL_INVALID_VALUE);
         return;
@@ -785,7 +843,7 @@ fn vertex_attrib_ipointer(
     guard context_ready(ctx) else { return; }
     guard require_webgl2(ctx) else { return; }
     guard index < WEBGL_MAX_VERTEX_ATTRIBS && size >= 1 && size <= 4 &&
-        stride >= 0 && stride <= 255 else {
+        stride >= 0 && stride <= 255 && offset <= 0x7FFFFFFFFFFFFFFF else {
         record_gl_error(ctx, GL_INVALID_VALUE);
         return;
     }
@@ -794,7 +852,7 @@ fn vertex_attrib_ipointer(
         return;
     }
     let elem_sz = attrib_type_byte_size(data_type);
-    guard ctx.bound_array_buffer != WEBGL_HANDLE_NONE && elem_sz > 0 &&
+    guard (ctx.bound_array_buffer != WEBGL_HANDLE_NONE || offset == 0) && elem_sz > 0 &&
         (offset % elem_sz) == 0 && ((stride as u64) % elem_sz) == 0 else {
         record_gl_error(ctx, GL_INVALID_OPERATION);
         return;
@@ -840,7 +898,7 @@ fn draw_range_elements(
         record_gl_error(ctx, GL_INVALID_ENUM);
         return;
     }
-    guard end >= start && count >= 0 && (count as u32) <= ctx.limits.max_draw_count else {
+    guard end >= start && count >= 0 && offset <= 0x7FFFFFFFFFFFFFFF else {
         record_gl_error(ctx, GL_INVALID_VALUE);
         return;
     }
@@ -850,6 +908,10 @@ fn draw_range_elements(
     }
     guard validate_draw_feedback_loop(ctx) else { return; }
     guard validate_draw_elements_vbo_bounds(ctx, count, index_type, offset, 1) else { return; }
+    guard (count as u32) <= ctx.limits.max_draw_count else {
+        record_gl_error(ctx, GL_INVALID_VALUE);
+        return;
+    }
     native_draw_range_elements(ctx.native_handle, mode, start, end, count, index_type, offset);
 }
 
@@ -919,9 +981,11 @@ fn create_query(ctx: WebGlContext&) -> u32 {
         if !slot.alive {
             slot.alive = true;
             slot.native_id = nid;
+            slot.ever_bound = false;
             slot.target = 0;
             slot.active = false;
             slot.available = false;
+            slot.ended_epoch = 0;
             slot.result = 0;
             slot.result_u64 = 0;
             ctx.live_queries += 1;
@@ -939,18 +1003,25 @@ fn delete_query(ctx: WebGlContext&, handle: u32) {
     guard require_webgl2(ctx) else { return; }
     let idx, ok = lookup_query(ctx, handle);
     guard ok else {
-        record_gl_error(ctx, GL_INVALID_OPERATION);
+        if !is_same_ctx_deleted_handle(handle, ctx.queries.len) {
+            record_gl_error(ctx, GL_INVALID_OPERATION);
+        }
         return;
     }
     clear_active_query_handle(ctx, handle);
     let slot .= ctx.queries[idx];
+    if slot.active {
+        native_end_query(ctx.native_handle, slot.target, slot.native_id);
+    }
     native_delete_query(ctx.native_handle, slot.native_id);
     slot.alive = false;
     slot.generation = next_generation(slot.generation);
     slot.native_id = 0;
+    slot.ever_bound = false;
     slot.target = 0;
     slot.active = false;
     slot.available = false;
+    slot.ended_epoch = 0;
     slot.result = 0;
     slot.result_u64 = 0;
     ctx.live_queries -= 1;
@@ -958,8 +1029,8 @@ fn delete_query(ctx: WebGlContext&, handle: u32) {
 
 fn is_query(ctx: WebGlContext&, handle: u32) -> bool {
     guard context_ready(ctx) && is_webgl2_context(ctx) else { return false; }
-    let _, ok = lookup_query(ctx, handle);
-    return ok;
+    let idx, ok = lookup_query(ctx, handle);
+    return ok && ctx.queries[idx].ever_bound;
 }
 
 fn begin_query(ctx: WebGlContext&, target: u32, handle: u32) {
@@ -979,9 +1050,11 @@ fn begin_query(ctx: WebGlContext&, target: u32, handle: u32) {
         record_gl_error(ctx, GL_INVALID_OPERATION);
         return;
     }
+    slot.ever_bound = true;
     slot.target = target;
     slot.active = true;
     slot.available = false;
+    slot.ended_epoch = 0;
     slot.result = 0;
     slot.result_u64 = 0;
     set_active_query_for_target(ctx, target, handle);
@@ -1004,6 +1077,7 @@ fn end_query(ctx: WebGlContext&, target: u32) {
     set_active_query_for_target(ctx, target, 0);
     let slot .= ctx.queries[idx];
     slot.active = false;
+    slot.ended_epoch = ctx.event_loop_epoch;
     if ctx.active_backend == WebGlActiveBackend.SoftwareNull {
         slot.available = true;
         if target == GL_TIME_ELAPSED_EXT {
@@ -1018,18 +1092,27 @@ fn end_query(ctx: WebGlContext&, target: u32) {
 }
 
 fn get_query(ctx: WebGlContext&, target: u32, pname: u32) -> u32 {
-    guard context_ready(ctx) else { return WEBGL_HANDLE_NONE; }
-    guard require_webgl2(ctx) else { return WEBGL_HANDLE_NONE; }
+    ctx.last_query_ok = true;
+    guard context_ready(ctx) else {
+        ctx.last_query_ok = false;
+        return WEBGL_HANDLE_NONE;
+    }
+    guard require_webgl2(ctx) else {
+        ctx.last_query_ok = false;
+        return WEBGL_HANDLE_NONE;
+    }
     if pname == GL_QUERY_COUNTER_BITS_EXT {
         guard ctx.ext_disjoint_timer_query &&
             (target == GL_TIME_ELAPSED_EXT || target == GL_TIMESTAMP_EXT) else {
             record_gl_error(ctx, GL_INVALID_ENUM);
+            ctx.last_query_ok = false;
             return 0;
         }
         return native_get_query_counter_bits(ctx.native_handle, target);
     }
     guard pname == GL_CURRENT_QUERY else {
         record_gl_error(ctx, GL_INVALID_ENUM);
+        ctx.last_query_ok = false;
         return WEBGL_HANDLE_NONE;
     }
     if ctx.ext_disjoint_timer_query && target == GL_TIMESTAMP_EXT {
@@ -1037,6 +1120,7 @@ fn get_query(ctx: WebGlContext&, target: u32, pname: u32) -> u32 {
     }
     guard is_valid_begin_query_target(ctx, target) else {
         record_gl_error(ctx, GL_INVALID_ENUM);
+        ctx.last_query_ok = false;
         return WEBGL_HANDLE_NONE;
     }
     return active_query_for_target(ctx, target);
@@ -1053,22 +1137,36 @@ fn sw_query_result_value(slot: QuerySlot&, pname: u32, is_timer: bool) -> u32 {
 }
 
 fn get_query_parameter(ctx: WebGlContext&, handle: u32, pname: u32) -> u32 {
-    guard context_ready(ctx) else { return 0; }
-    guard require_webgl2(ctx) else { return 0; }
+    ctx.last_query_ok = true;
+    guard context_ready(ctx) else {
+        ctx.last_query_ok = false;
+        return 0;
+    }
+    guard require_webgl2(ctx) else {
+        ctx.last_query_ok = false;
+        return 0;
+    }
     guard pname == GL_QUERY_RESULT || pname == GL_QUERY_RESULT_AVAILABLE else {
         record_gl_error(ctx, GL_INVALID_ENUM);
+        ctx.last_query_ok = false;
         return 0;
     }
     let idx, ok = lookup_query(ctx, handle);
     guard ok && !ctx.queries[idx].active else {
         record_gl_error(ctx, GL_INVALID_OPERATION);
+        ctx.last_query_ok = false;
         return 0;
     }
     let slot .= ctx.queries[idx];
     let is_timer = slot.target == GL_TIME_ELAPSED_EXT || slot.target == GL_TIMESTAMP_EXT;
     if is_timer && !ctx.ext_disjoint_timer_query {
         record_gl_error(ctx, GL_INVALID_OPERATION);
+        ctx.last_query_ok = false;
         return 0;
+    }
+    if pname == GL_QUERY_RESULT_AVAILABLE && ctx.defer_async_queries &&
+        slot.ended_epoch == ctx.event_loop_epoch {
+        return GL_FALSE;
     }
     if ctx.active_backend == WebGlActiveBackend.SoftwareNull {
         return sw_query_result_value(slot, pname, is_timer);
@@ -1111,18 +1209,20 @@ fn fence_sync(ctx: WebGlContext&, condition: u32, flags: u32) -> u32 {
             slot.condition = condition;
             slot.flags = flags;
             slot.status = init_status;
+            slot.created_epoch = ctx.event_loop_epoch;
             ctx.live_syncs += 1;
             return encode_handle(i, slot.generation);
         }
     }
     let idx = ctx.syncs.len;
     ctx.syncs.push(SyncSlot {
-        alive:      true,
-        generation: 1,
-        native_id:  nid,
-        condition:  condition,
-        flags:      flags,
-        status:     init_status,
+        alive:         true,
+        generation:    1,
+        native_id:     nid,
+        condition:     condition,
+        flags:         flags,
+        status:        init_status,
+        created_epoch: ctx.event_loop_epoch,
     });
     ctx.live_syncs += 1;
     return encode_handle(idx, 1);
@@ -1133,7 +1233,9 @@ fn delete_sync(ctx: WebGlContext&, handle: u32) {
     guard require_webgl2(ctx) else { return; }
     let idx, ok = lookup_sync(ctx, handle);
     guard ok else {
-        record_gl_error(ctx, GL_INVALID_OPERATION);
+        if !is_same_ctx_deleted_handle(handle, ctx.syncs.len) {
+            record_gl_error(ctx, GL_INVALID_OPERATION);
+        }
         return;
     }
     let slot .= ctx.syncs[idx];
@@ -1142,6 +1244,7 @@ fn delete_sync(ctx: WebGlContext&, handle: u32) {
     slot.generation = next_generation(slot.generation);
     slot.native_id = 0;
     slot.status = GL_UNSIGNALED;
+    slot.created_epoch = 0;
     ctx.live_syncs -= 1;
 }
 
@@ -1158,12 +1261,22 @@ fn client_wait_sync(ctx: WebGlContext&, handle: u32, flags: u32, timeout: u64) -
         record_gl_error(ctx, GL_INVALID_VALUE);
         return GL_WAIT_FAILED;
     }
+    guard timeout <= WEBGL2_MAX_CLIENT_WAIT_TIMEOUT_NS else {
+        record_gl_error(ctx, GL_INVALID_OPERATION);
+        return GL_WAIT_FAILED;
+    }
     let idx, ok = lookup_sync(ctx, handle);
     guard ok else {
         record_gl_error(ctx, GL_INVALID_OPERATION);
         return GL_WAIT_FAILED;
     }
     let slot .= ctx.syncs[idx];
+    if ctx.defer_async_queries && slot.created_epoch == ctx.event_loop_epoch {
+        if (flags & GL_SYNC_FLUSH_COMMANDS_BIT) != 0 {
+            native_w2_flush(ctx.native_handle);
+        }
+        return GL_TIMEOUT_EXPIRED;
+    }
     let res = native_client_wait_sync(ctx.native_handle, slot.native_id, flags, timeout);
     if res == GL_ALREADY_SIGNALED || res == GL_CONDITION_SATISFIED {
         slot.status = GL_SIGNALED;
@@ -1187,22 +1300,34 @@ fn wait_sync(ctx: WebGlContext&, handle: u32, flags: u32, timeout: u64) {
 }
 
 fn get_sync_parameter(ctx: WebGlContext&, handle: u32, pname: u32) -> u32 {
-    guard context_ready(ctx) else { return 0; }
-    guard require_webgl2(ctx) else { return 0; }
+    ctx.last_query_ok = true;
+    guard context_ready(ctx) else {
+        ctx.last_query_ok = false;
+        return 0;
+    }
+    guard require_webgl2(ctx) else {
+        ctx.last_query_ok = false;
+        return 0;
+    }
     guard pname == GL_OBJECT_TYPE || pname == GL_SYNC_STATUS ||
         pname == GL_SYNC_CONDITION || pname == GL_SYNC_FLAGS else {
         record_gl_error(ctx, GL_INVALID_ENUM);
+        ctx.last_query_ok = false;
         return 0;
     }
     let idx, ok = lookup_sync(ctx, handle);
     guard ok else {
         record_gl_error(ctx, GL_INVALID_OPERATION);
+        ctx.last_query_ok = false;
         return 0;
     }
     let slot .= ctx.syncs[idx];
     if pname == GL_OBJECT_TYPE { return GL_SYNC_FENCE; }
     if pname == GL_SYNC_CONDITION { return slot.condition; }
     if pname == GL_SYNC_FLAGS { return slot.flags; }
+    if ctx.defer_async_queries && slot.created_epoch == ctx.event_loop_epoch {
+        return GL_UNSIGNALED;
+    }
     if ctx.active_backend == WebGlActiveBackend.SoftwareNull {
         return slot.status;
     }
@@ -1218,6 +1343,7 @@ fn get_sync_parameter(ctx: WebGlContext&, handle: u32, pname: u32) -> u32 {
 fn reset_tfb_slot(slot: TransformFeedbackSlot&, nid: u32) {
     slot.alive = true;
     slot.native_id = nid;
+    slot.ever_bound = false;
     slot.active = false;
     slot.paused = false;
     slot.primitive_mode = 0;
@@ -1258,7 +1384,13 @@ fn delete_transform_feedback(ctx: WebGlContext&, handle: u32) {
     guard context_ready(ctx) && handle != WEBGL_HANDLE_NONE else { return; }
     guard require_webgl2(ctx) else { return; }
     let idx, ok = lookup_tfb(ctx, handle);
-    guard ok && !ctx.tfbs[idx].active else {
+    guard ok else {
+        if !is_same_ctx_deleted_handle(handle, ctx.tfbs.len) {
+            record_gl_error(ctx, GL_INVALID_OPERATION);
+        }
+        return;
+    }
+    guard !ctx.tfbs[idx].active else {
         record_gl_error(ctx, GL_INVALID_OPERATION);
         return;
     }
@@ -1266,18 +1398,27 @@ fn delete_transform_feedback(ctx: WebGlContext&, handle: u32) {
         ctx.bound_tfb = 0;
         native_bind_transform_feedback(ctx.native_handle, GL_TRANSFORM_FEEDBACK, 0);
     }
+    var attached: u32[32] = [0; 32];
+    for i in 32 {
+        attached[i] = ctx.tfbs[idx].buffers[i];
+    }
     let slot .= ctx.tfbs[idx];
     native_delete_transform_feedback(ctx.native_handle, slot.native_id);
     reset_tfb_slot(slot, 0);
     slot.alive = false;
     slot.generation = next_generation(slot.generation);
     ctx.live_tfbs -= 1;
+    for i in 32 {
+        if attached[i] != WEBGL_HANDLE_NONE {
+            maybe_finalize_deleted_buffer(ctx, attached[i]);
+        }
+    }
 }
 
 fn is_transform_feedback(ctx: WebGlContext&, handle: u32) -> bool {
     guard context_ready(ctx) && is_webgl2_context(ctx) else { return false; }
-    let _, ok = lookup_tfb(ctx, handle);
-    return ok;
+    let idx, ok = lookup_tfb(ctx, handle);
+    return ok && ctx.tfbs[idx].ever_bound;
 }
 
 fn bind_transform_feedback(ctx: WebGlContext&, target: u32, handle: u32) {
@@ -1287,12 +1428,9 @@ fn bind_transform_feedback(ctx: WebGlContext&, target: u32, handle: u32) {
         record_gl_error(ctx, GL_INVALID_ENUM);
         return;
     }
-    if ctx.bound_tfb != WEBGL_HANDLE_NONE {
-        let cidx, cok = lookup_tfb(ctx, ctx.bound_tfb);
-        guard !cok || !ctx.tfbs[cidx].active || ctx.tfbs[cidx].paused else {
-            record_gl_error(ctx, GL_INVALID_OPERATION);
-            return;
-        }
+    guard !is_tfb_active_unpaused(ctx) else {
+        record_gl_error(ctx, GL_INVALID_OPERATION);
+        return;
     }
     var nid: u32 = 0;
     if handle != WEBGL_HANDLE_NONE {
@@ -1301,6 +1439,7 @@ fn bind_transform_feedback(ctx: WebGlContext&, target: u32, handle: u32) {
             record_gl_error(ctx, GL_INVALID_OPERATION);
             return;
         }
+        ctx.tfbs[idx].ever_bound = true;
         nid = ctx.tfbs[idx].native_id;
     }
     ctx.bound_tfb = handle;
@@ -1314,8 +1453,25 @@ fn begin_transform_feedback(ctx: WebGlContext&, primitive_mode: u32) {
         record_gl_error(ctx, GL_INVALID_ENUM);
         return;
     }
-    guard ctx.bound_program != WEBGL_HANDLE_NONE else {
+    let pidx, pok = lookup_program(ctx, ctx.bound_program);
+    guard pok && ctx.programs[pidx].link_ok else {
         record_gl_error(ctx, GL_INVALID_OPERATION);
+        return;
+    }
+    let tf_cnt = native_program_tf_varying_count(ctx.native_handle, ctx.programs[pidx].native_id);
+    guard tf_cnt > 0 else {
+        record_gl_error(ctx, GL_INVALID_OPERATION);
+        return;
+    }
+    if ctx.bound_tfb == WEBGL_HANDLE_NONE {
+        guard !ctx.default_tfb_active else {
+            record_gl_error(ctx, GL_INVALID_OPERATION);
+            return;
+        }
+        ctx.default_tfb_active = true;
+        ctx.default_tfb_paused = false;
+        ctx.default_tfb_primitive_mode = primitive_mode;
+        native_begin_transform_feedback(ctx.native_handle, primitive_mode);
         return;
     }
     let tidx, tok = lookup_tfb(ctx, ctx.bound_tfb);
@@ -1333,6 +1489,17 @@ fn begin_transform_feedback(ctx: WebGlContext&, primitive_mode: u32) {
 fn end_transform_feedback(ctx: WebGlContext&) {
     guard context_ready(ctx) else { return; }
     guard require_webgl2(ctx) else { return; }
+    if ctx.bound_tfb == WEBGL_HANDLE_NONE {
+        guard ctx.default_tfb_active else {
+            record_gl_error(ctx, GL_INVALID_OPERATION);
+            return;
+        }
+        ctx.default_tfb_active = false;
+        ctx.default_tfb_paused = false;
+        ctx.default_tfb_primitive_mode = 0;
+        native_end_transform_feedback(ctx.native_handle);
+        return;
+    }
     let tidx, tok = lookup_tfb(ctx, ctx.bound_tfb);
     guard tok && ctx.tfbs[tidx].active else {
         record_gl_error(ctx, GL_INVALID_OPERATION);
@@ -1348,6 +1515,15 @@ fn end_transform_feedback(ctx: WebGlContext&) {
 fn pause_transform_feedback(ctx: WebGlContext&) {
     guard context_ready(ctx) else { return; }
     guard require_webgl2(ctx) else { return; }
+    if ctx.bound_tfb == WEBGL_HANDLE_NONE {
+        guard ctx.default_tfb_active && !ctx.default_tfb_paused else {
+            record_gl_error(ctx, GL_INVALID_OPERATION);
+            return;
+        }
+        ctx.default_tfb_paused = true;
+        native_pause_transform_feedback(ctx.native_handle);
+        return;
+    }
     let tidx, tok = lookup_tfb(ctx, ctx.bound_tfb);
     guard tok && ctx.tfbs[tidx].active && !ctx.tfbs[tidx].paused else {
         record_gl_error(ctx, GL_INVALID_OPERATION);
@@ -1360,6 +1536,15 @@ fn pause_transform_feedback(ctx: WebGlContext&) {
 fn resume_transform_feedback(ctx: WebGlContext&) {
     guard context_ready(ctx) else { return; }
     guard require_webgl2(ctx) else { return; }
+    if ctx.bound_tfb == WEBGL_HANDLE_NONE {
+        guard ctx.default_tfb_active && ctx.default_tfb_paused else {
+            record_gl_error(ctx, GL_INVALID_OPERATION);
+            return;
+        }
+        ctx.default_tfb_paused = false;
+        native_resume_transform_feedback(ctx.native_handle);
+        return;
+    }
     let tidx, tok = lookup_tfb(ctx, ctx.bound_tfb);
     guard tok && ctx.tfbs[tidx].active && ctx.tfbs[tidx].paused else {
         record_gl_error(ctx, GL_INVALID_OPERATION);
@@ -1430,10 +1615,6 @@ fn get_transform_feedback_varying(
     let pidx, ok = lookup_program(ctx, program);
     guard ok && ctx.programs[pidx].link_ok else {
         record_gl_error(ctx, GL_INVALID_OPERATION);
-        return false;
-    }
-    guard index < ctx.programs[pidx].tf_varying_count else {
-        record_gl_error(ctx, GL_INVALID_VALUE);
         return false;
     }
     var buf: u8[256] = [0; 256];

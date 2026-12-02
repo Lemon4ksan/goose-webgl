@@ -13,37 +13,29 @@
 typedef struct {
     const char *webgl_name;
     const char *gl_name;
+    const char *alt_gl_name;
     int         always_supported;
+    uint32_t    ver_mask; // 1 = WebGL 1 only, 2 = WebGL 2 only, 3 = both
 } WebGlExtMapEntry;
 
 static const WebGlExtMapEntry kWebGlExtMap[] = {
-    {"WEBGL_lose_context",              NULL,                                  1},
-    {"WEBGL_debug_renderer_info",       NULL,                                  1},
-    {"WEBGL_multi_draw",                "GL_ANGLE_multi_draw",                 1},
-    {"EXT_texture_filter_anisotropic",  "GL_EXT_texture_filter_anisotropic",   0},
-    {"KHR_parallel_shader_compile",     "GL_KHR_parallel_shader_compile",      0},
-    {"EXT_disjoint_timer_query_webgl2", "GL_EXT_disjoint_timer_query",         0},
-    {"EXT_color_buffer_float",          "GL_EXT_color_buffer_float",           0},
-    {"EXT_color_buffer_half_float",     "GL_EXT_color_buffer_half_float",      0},
-    {"OES_texture_float_linear",        "GL_OES_texture_float_linear",         0},
-    {"OES_element_index_uint",          "GL_OES_element_index_uint",           0},
-    {"OES_standard_derivatives",        "GL_OES_standard_derivatives",         0},
-    {"OES_vertex_array_object",         "GL_OES_vertex_array_object",          0},
-};
-
-static const char *const kSwSupportedExts[] = {
-    "EXT_texture_filter_anisotropic",
-    "WEBGL_debug_renderer_info",
-    "WEBGL_lose_context",
-    "KHR_parallel_shader_compile",
-    "WEBGL_multi_draw",
-    "EXT_disjoint_timer_query_webgl2",
-    "EXT_color_buffer_float",
-    "EXT_color_buffer_half_float",
-    "OES_texture_float_linear",
-    "OES_element_index_uint",
-    "OES_standard_derivatives",
-    "OES_vertex_array_object",
+    {"WEBGL_lose_context",              NULL,                                  NULL,                                     1, 3u},
+    {"WEBGL_debug_renderer_info",       NULL,                                  NULL,                                     1, 3u},
+    {"WEBGL_multi_draw",                "GL_ANGLE_multi_draw",                 NULL,                                     1, 3u},
+    {"EXT_texture_filter_anisotropic",  "GL_EXT_texture_filter_anisotropic",   NULL,                                     0, 3u},
+    {"KHR_parallel_shader_compile",     "GL_KHR_parallel_shader_compile",      NULL,                                     0, 3u},
+    {"EXT_disjoint_timer_query_webgl2", "GL_EXT_disjoint_timer_query",         NULL,                                     0, 2u},
+    {"EXT_color_buffer_float",          "GL_EXT_color_buffer_float",           NULL,                                     0, 2u},
+    {"EXT_color_buffer_half_float",     "GL_EXT_color_buffer_half_float",      NULL,                                     0, 3u},
+    {"OES_texture_float_linear",        "GL_OES_texture_float_linear",         NULL,                                     0, 3u},
+    {"EXT_float_blend",                 "GL_EXT_float_blend",                  NULL,                                     0, 3u},
+    {"OES_element_index_uint",          "GL_OES_element_index_uint",           NULL,                                     0, 1u},
+    {"OES_standard_derivatives",        "GL_OES_standard_derivatives",         NULL,                                     0, 1u},
+    {"OES_vertex_array_object",         "GL_OES_vertex_array_object",          NULL,                                     0, 1u},
+    {"ANGLE_instanced_arrays",          "GL_ANGLE_instanced_arrays",           NULL,                                     0, 1u},
+    {"OES_texture_half_float",          "GL_OES_texture_half_float",           NULL,                                     0, 1u},
+    {"OES_texture_float",               "GL_OES_texture_float",                NULL,                                     0, 1u},
+    {"WEBGL_color_buffer_float",        "GL_CHROMIUM_color_buffer_float_rgba", "GL_EXT_color_buffer_float",              0, 1u},
 };
 
 static void ext_drain_gl_errors(const BridgeCtx *c) {
@@ -149,48 +141,34 @@ static int ext_is_supported_cstr(const BridgeCtx *c, const char *name, const cha
     if (!c || !name || name[0] == '\0') {
         return 0;
     }
-    if (!webgl_internal_is_angle_ctx(c)) {
-        size_t n = sizeof(kSwSupportedExts) / sizeof(kSwSupportedExts[0]);
-        for (size_t i = 0; i < n; i++) {
-            if (strcmp(kSwSupportedExts[i], name) == 0) {
-                return 1;
-            }
-        }
+    const WebGlExtMapEntry *m = ext_find_map(name);
+    if (!m) {
         return 0;
     }
-
-    const WebGlExtMapEntry *m = ext_find_map(name);
-    if (m) {
-        if (m->gl_name) {
-            int req = 0;
-            if (ext_check_angle_gl_name(c, m->gl_name, &req)) {
-                if (out_gl_name) { *out_gl_name = m->gl_name; }
-                if (out_needs_request) { *out_needs_request = req; }
-                return 1;
-            }
-        }
-        return m->always_supported ? 1 : 0;
+    uint32_t ver_bit = (c->webgl_version == 1u) ? 1u : 2u;
+    if ((m->ver_mask & ver_bit) == 0u) {
+        return 0;
     }
-
-    int req = 0;
-    if (ext_check_angle_gl_name(c, name, &req)) {
-        if (out_gl_name) { *out_gl_name = name; }
-        if (out_needs_request) { *out_needs_request = req; }
+    if (!webgl_internal_is_angle_ctx(c)) {
         return 1;
     }
-    if (strncmp(name, "GL_", 3) != 0) {
-        char prefixed[260];
-        size_t nlen = strlen(name);
-        if (nlen + 4u < sizeof(prefixed)) {
-            memcpy(prefixed, "GL_", 3u);
-            memcpy(prefixed + 3u, name, nlen + 1u);
-            if (ext_check_angle_gl_name(c, prefixed, &req)) {
-                if (out_needs_request) { *out_needs_request = req; }
-                return 1;
-            }
+    if (m->gl_name) {
+        int req = 0;
+        if (ext_check_angle_gl_name(c, m->gl_name, &req)) {
+            if (out_gl_name) { *out_gl_name = m->gl_name; }
+            if (out_needs_request) { *out_needs_request = req; }
+            return 1;
         }
     }
-    return 0;
+    if (m->alt_gl_name) {
+        int req = 0;
+        if (ext_check_angle_gl_name(c, m->alt_gl_name, &req)) {
+            if (out_gl_name) { *out_gl_name = m->alt_gl_name; }
+            if (out_needs_request) { *out_needs_request = req; }
+            return 1;
+        }
+    }
+    return m->always_supported ? 1 : 0;
 }
 
 int32_t webgl_bridge_extensions_ready(void) {
@@ -206,30 +184,40 @@ int32_t is_extension_supported_native(uint32_t handle, WebGlBytesRo name) {
     return ext_is_supported_cstr(c, name_buf, NULL, NULL) ? 1 : 0;
 }
 
+static void ext_try_request_angle_name(const BridgeCtx *c, const char *gl_name) {
+    if (!c || !gl_name || !c->gl.glRequestExtensionANGLE) {
+        return;
+    }
+    int req = 0;
+    if (ext_check_angle_gl_name(c, gl_name, &req) && req) {
+        c->gl.glRequestExtensionANGLE(gl_name);
+        ext_drain_gl_errors(c);
+    }
+}
+
 int32_t request_extension_native(uint32_t handle, WebGlBytesRo name) {
     BridgeCtx *c = webgl_internal_lookup_ctx(handle);
     char name_buf[256];
     if (!c || name.len <= 0 || !webgl_internal_copy_cstr_bounded(name, name_buf, sizeof(name_buf))) {
         return 0;
     }
-    const char *gl_name = NULL;
-    int needs_req = 0;
-    if (!ext_is_supported_cstr(c, name_buf, &gl_name, &needs_req)) {
+    const WebGlExtMapEntry *m = ext_find_map(name_buf);
+    if (!m || !ext_is_supported_cstr(c, name_buf, NULL, NULL)) {
         return 0;
     }
-    if (webgl_internal_is_angle_ctx(c) && needs_req && c->gl.glRequestExtensionANGLE) {
-        if (gl_name) {
-            c->gl.glRequestExtensionANGLE(gl_name);
-        } else if (strncmp(name_buf, "GL_", 3) != 0) {
-            char prefixed[260];
-            size_t nlen = strlen(name_buf);
-            if (nlen + 4u < sizeof(prefixed)) {
-                memcpy(prefixed, "GL_", 3u);
-                memcpy(prefixed + 3u, name_buf, nlen + 1u);
-                c->gl.glRequestExtensionANGLE(prefixed);
-            }
+    if (webgl_internal_is_angle_ctx(c) && c->gl.glRequestExtensionANGLE) {
+        if (strcmp(name_buf, "WEBGL_color_buffer_float") == 0) {
+            ext_try_request_angle_name(c, "GL_OES_texture_float");
         }
-        ext_drain_gl_errors(c);
+        ext_try_request_angle_name(c, m->gl_name);
+        ext_try_request_angle_name(c, m->alt_gl_name);
+        if (strcmp(name_buf, "WEBGL_multi_draw") == 0 && c->webgl_version == 1u) {
+            ext_try_request_angle_name(c, "GL_ANGLE_instanced_arrays");
+        }
+        if (strcmp(name_buf, "WEBGL_color_buffer_float") == 0 ||
+            strcmp(name_buf, "EXT_color_buffer_float") == 0) {
+            ext_try_request_angle_name(c, "GL_EXT_float_blend");
+        }
     }
     return 1;
 }
@@ -348,6 +336,14 @@ void webgl_bridge_multi_draw_arrays_instanced(
         c->gl.glMultiDrawArraysInstancedANGLE(mode, firsts.data, counts.data, instance_counts.data, drawcount);
         return;
     }
+    if (c->backend_kind == WEBGL_ACTIVE_ANGLE_GLES2 && c->gl.glDrawArraysInstancedANGLE) {
+        for (int32_t i = 0; i < drawcount; i++) {
+            if (counts.data[i] > 0 && instance_counts.data[i] > 0) {
+                c->gl.glDrawArraysInstancedANGLE(mode, firsts.data[i], counts.data[i], instance_counts.data[i]);
+            }
+        }
+        return;
+    }
     if (!c->gl.glDrawArraysInstanced) {
         return;
     }
@@ -398,6 +394,18 @@ void webgl_bridge_multi_draw_elements_instanced(
         );
         if (heap_alloc) {
             free((void *)ptrs);
+        }
+        return;
+    }
+    if (c->backend_kind == WEBGL_ACTIVE_ANGLE_GLES2 && c->gl.glDrawElementsInstancedANGLE) {
+        for (int32_t i = 0; i < drawcount; i++) {
+            if (counts.data[i] > 0 && instance_counts.data[i] > 0) {
+                c->gl.glDrawElementsInstancedANGLE(
+                    mode, counts.data[i], index_type,
+                    (const void *)(uintptr_t)offsets.data[i],
+                    instance_counts.data[i]
+                );
+            }
         }
         return;
     }

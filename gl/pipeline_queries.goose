@@ -256,6 +256,9 @@ fn mark_extension_enabled(ctx: WebGlContext&, name: const u8[:]) {
         ctx.ext_parallel_shader_compile = true;
     } else if name == "WEBGL_multi_draw" {
         ctx.ext_multi_draw = true;
+        if !is_webgl2_context(ctx) {
+            ctx.ext_instanced_arrays = true;
+        }
     } else if name == "EXT_disjoint_timer_query_webgl2" {
         ctx.ext_disjoint_timer_query = true;
     } else if name == "EXT_color_buffer_float" {
@@ -264,6 +267,20 @@ fn mark_extension_enabled(ctx: WebGlContext&, name: const u8[:]) {
         ctx.ext_color_buffer_half_float = true;
     } else if name == "OES_texture_float_linear" {
         ctx.ext_texture_float_linear = true;
+    } else if name == "OES_vertex_array_object" {
+        ctx.ext_oes_vao = true;
+    } else if name == "OES_standard_derivatives" {
+        ctx.ext_standard_derivatives = true;
+    } else if name == "ANGLE_instanced_arrays" {
+        ctx.ext_instanced_arrays = true;
+    } else if name == "OES_texture_half_float" {
+        ctx.ext_oes_texture_half_float = true;
+    } else if name == "OES_texture_float" {
+        ctx.ext_oes_texture_float = true;
+    } else if name == "WEBGL_color_buffer_float" {
+        ctx.ext_webgl_color_buffer_float = true;
+    } else if name == "EXT_float_blend" {
+        ctx.ext_float_blend = true;
     }
 }
 
@@ -292,7 +309,8 @@ fn hint(ctx: WebGlContext&, target: u32, mode: u32) {
     }
     if target == GL_GENERATE_MIPMAP_HINT {
         ctx.generate_mipmap_hint = mode;
-    } else if target == GL_FRAGMENT_SHADER_DERIVATIVE_HINT && is_webgl2_context(ctx) {
+    } else if target == GL_FRAGMENT_SHADER_DERIVATIVE_HINT &&
+        (is_webgl2_context(ctx) || ctx.ext_standard_derivatives) {
         ctx.fragment_derivative_hint = mode;
     } else {
         record_gl_error(ctx, GL_INVALID_ENUM);
@@ -414,11 +432,16 @@ fn stencil_mask_separate(ctx: WebGlContext&, face: u32, mask: u32) {
 
 fn blend_color(ctx: WebGlContext&, r: f32, g: f32, b: f32, a: f32) {
     guard context_ready(ctx) else { return; }
-    ctx.blend_color_r = r;
-    ctx.blend_color_g = g;
-    ctx.blend_color_b = b;
-    ctx.blend_color_a = a;
-    native_blend_color(ctx.native_handle, r, g, b, a);
+    let clamp = !is_webgl2_context(ctx) && !ctx.ext_color_buffer_half_float && !ctx.ext_webgl_color_buffer_float;
+    let cr = if clamp { clamp01(r) } else { r };
+    let cg = if clamp { clamp01(g) } else { g };
+    let cb = if clamp { clamp01(b) } else { b };
+    let ca = if clamp { clamp01(a) } else { a };
+    ctx.blend_color_r = cr;
+    ctx.blend_color_g = cg;
+    ctx.blend_color_b = cb;
+    ctx.blend_color_a = ca;
+    native_blend_color(ctx.native_handle, cr, cg, cb, ca);
 }
 
 fn blend_eq_supported(ctx: WebGlContext&, mode: u32) -> bool {
@@ -621,7 +644,11 @@ fn detach_shader(ctx: WebGlContext&, prog: u32, shader: u32) {
         return;
     }
     if s.attached_count > 0 { s.attached_count -= 1; }
+    let finalize_sh = s.attached_count == 0 && s.delete_pending;
     native_detach_shader(ctx.native_handle, p.native_id, s.native_id);
+    if finalize_sh {
+        finalize_shader_slot(ctx, sidx);
+    }
 }
 
 fn validate_program(ctx: WebGlContext&, prog: u32) -> bool {
@@ -931,8 +958,10 @@ fn lookup_cap_state(ctx: WebGlContext&, cap: u32) -> bool, bool {
     if cap == GL_POLYGON_OFFSET_FILL { return ctx.polygon_offset_fill_enabled, true; }
     if cap == GL_SAMPLE_ALPHA_TO_COVERAGE { return ctx.sample_alpha_to_coverage_enabled, true; }
     if cap == GL_SAMPLE_COVERAGE { return ctx.sample_coverage_enabled, true; }
-    if cap == GL_RASTERIZER_DISCARD { return ctx.rasterizer_discard_enabled, true; }
-    if cap == GL_PRIMITIVE_RESTART_FIXED_INDEX {
+    if cap == GL_RASTERIZER_DISCARD && is_webgl2_context(ctx) {
+        return ctx.rasterizer_discard_enabled, true;
+    }
+    if cap == GL_PRIMITIVE_RESTART_FIXED_INDEX && is_webgl2_context(ctx) {
         return ctx.primitive_restart_fixed_index_enabled, true;
     }
     return false, false;
@@ -950,74 +979,82 @@ fn is_enabled(ctx: WebGlContext&, cap: u32) -> bool {
 
 fn is_buffer(ctx: WebGlContext&, handle: u32) -> bool {
     guard context_ready(ctx) else { return false; }
-    let _, ok = lookup_buffer(ctx, handle);
-    return ok;
+    let idx, ok = lookup_buffer(ctx, handle);
+    return ok && ctx.buffers[idx].ever_bound;
 }
 
 fn is_framebuffer(ctx: WebGlContext&, handle: u32) -> bool {
     guard context_ready(ctx) else { return false; }
-    let _, ok = lookup_fbo(ctx, handle);
-    return ok;
+    let idx, ok = lookup_fbo(ctx, handle);
+    return ok && ctx.fbos[idx].ever_bound;
 }
 
 fn is_program(ctx: WebGlContext&, handle: u32) -> bool {
     guard context_ready(ctx) else { return false; }
-    let _, ok = lookup_program(ctx, handle);
-    return ok;
+    let idx, ok = lookup_program(ctx, handle);
+    return ok && !ctx.programs[idx].delete_pending;
 }
 
 fn is_renderbuffer(ctx: WebGlContext&, handle: u32) -> bool {
     guard context_ready(ctx) else { return false; }
-    let _, ok = lookup_rbo(ctx, handle);
-    return ok;
+    let idx, ok = lookup_rbo(ctx, handle);
+    return ok && ctx.rbos[idx].ever_bound;
 }
 
 fn is_shader(ctx: WebGlContext&, handle: u32) -> bool {
     guard context_ready(ctx) else { return false; }
-    let _, ok = lookup_shader(ctx, handle);
-    return ok;
+    let idx, ok = lookup_shader(ctx, handle);
+    return ok && !ctx.shaders[idx].delete_pending;
 }
 
 fn is_texture(ctx: WebGlContext&, handle: u32) -> bool {
     guard context_ready(ctx) else { return false; }
-    let _, ok = lookup_texture(ctx, handle);
-    return ok;
+    let idx, ok = lookup_texture(ctx, handle);
+    return ok && ctx.textures[idx].ever_bound;
 }
 
 fn is_vertex_array(ctx: WebGlContext&, handle: u32) -> bool {
     guard context_ready(ctx) else { return false; }
-    guard is_webgl2_context(ctx) else {
+    guard is_webgl2_context(ctx) || ctx.ext_oes_vao else {
         record_gl_error(ctx, GL_INVALID_OPERATION);
         return false;
     }
-    let _, ok = lookup_vao(ctx, handle);
-    return ok;
+    let idx, ok = lookup_vao(ctx, handle);
+    return ok && ctx.vaos[idx].ever_bound;
 }
 
 // ---- getParameter* Queries -------------------------------------------------
 
-fn query_binding_param(ctx: WebGlContext&, pname: u32) -> i32, bool {
+fn query_binding_param_gl2(ctx: WebGlContext&, pname: u32) -> i32, bool {
+    guard is_webgl2_context(ctx) else { return 0, false; }
     let u = ctx.active_tex_unit as i64;
-    if pname == GL_CURRENT_PROGRAM { return ctx.bound_program as! i32, true; }
-    if pname == GL_ARRAY_BUFFER_BINDING { return ctx.bound_array_buffer as! i32, true; }
-    if pname == GL_ELEMENT_ARRAY_BUFFER_BINDING { return current_element_array_buffer(ctx) as! i32, true; }
     if pname == GL_UNIFORM_BUFFER_BINDING { return ctx.bound_uniform_buffer as! i32, true; }
     if pname == GL_COPY_READ_BUFFER_BINDING { return ctx.bound_copy_read_buffer as! i32, true; }
     if pname == GL_COPY_WRITE_BUFFER_BINDING { return ctx.bound_copy_write_buffer as! i32, true; }
     if pname == GL_PIXEL_PACK_BUFFER_BINDING { return ctx.bound_pixel_pack_buffer as! i32, true; }
     if pname == GL_PIXEL_UNPACK_BUFFER_BINDING { return ctx.bound_pixel_unpack_buffer as! i32, true; }
     if pname == GL_TRANSFORM_FEEDBACK_BUFFER_BINDING { return ctx.bound_transform_feedback_buffer as! i32, true; }
-    if pname == GL_VERTEX_ARRAY_BINDING { return ctx.bound_vao as! i32, true; }
-    if pname == GL_FRAMEBUFFER_BINDING { return ctx.bound_draw_fbo as! i32, true; }
     if pname == GL_READ_FRAMEBUFFER_BINDING { return ctx.bound_read_fbo as! i32, true; }
-    if pname == GL_RENDERBUFFER_BINDING { return ctx.bound_rbo as! i32, true; }
-    if pname == GL_TEXTURE_BINDING_2D { return ctx.bound_tex_2d[u] as! i32, true; }
-    if pname == GL_TEXTURE_BINDING_CUBE_MAP { return ctx.bound_tex_cube[u] as! i32, true; }
     if pname == GL_TEXTURE_BINDING_3D { return ctx.bound_tex_3d[u] as! i32, true; }
     if pname == GL_TEXTURE_BINDING_2D_ARRAY { return ctx.bound_tex_2d_array[u] as! i32, true; }
     if pname == GL_SAMPLER_BINDING { return ctx.bound_samplers[u] as! i32, true; }
     if pname == GL_TRANSFORM_FEEDBACK_BINDING { return ctx.bound_tfb as! i32, true; }
     return 0, false;
+}
+
+fn query_binding_param(ctx: WebGlContext&, pname: u32) -> i32, bool {
+    let u = ctx.active_tex_unit as i64;
+    if pname == GL_CURRENT_PROGRAM { return ctx.bound_program as! i32, true; }
+    if pname == GL_ARRAY_BUFFER_BINDING { return ctx.bound_array_buffer as! i32, true; }
+    if pname == GL_ELEMENT_ARRAY_BUFFER_BINDING { return current_element_array_buffer(ctx) as! i32, true; }
+    if pname == GL_VERTEX_ARRAY_BINDING && (is_webgl2_context(ctx) || ctx.ext_oes_vao) {
+        return ctx.bound_vao as! i32, true;
+    }
+    if pname == GL_FRAMEBUFFER_BINDING { return ctx.bound_draw_fbo as! i32, true; }
+    if pname == GL_RENDERBUFFER_BINDING { return ctx.bound_rbo as! i32, true; }
+    if pname == GL_TEXTURE_BINDING_2D { return ctx.bound_tex_2d[u] as! i32, true; }
+    if pname == GL_TEXTURE_BINDING_CUBE_MAP { return ctx.bound_tex_cube[u] as! i32, true; }
+    return query_binding_param_gl2(ctx, pname);
 }
 
 fn query_pipeline_param_i32(ctx: WebGlContext&, pname: u32) -> i32, bool {
@@ -1032,7 +1069,10 @@ fn query_pipeline_param_i32(ctx: WebGlContext&, pname: u32) -> i32, bool {
     if pname == GL_FRONT_FACE { return ctx.front_face_mode as! i32, true; }
     if pname == GL_DEPTH_FUNC { return ctx.depth_func_mode as! i32, true; }
     if pname == GL_GENERATE_MIPMAP_HINT { return ctx.generate_mipmap_hint as! i32, true; }
-    if pname == GL_FRAGMENT_SHADER_DERIVATIVE_HINT { return ctx.fragment_derivative_hint as! i32, true; }
+    if pname == GL_FRAGMENT_SHADER_DERIVATIVE_HINT &&
+        (is_webgl2_context(ctx) || ctx.ext_standard_derivatives) {
+        return ctx.fragment_derivative_hint as! i32, true;
+    }
     return 0, false;
 }
 
@@ -1057,18 +1097,19 @@ fn query_stencil_and_store_i32(ctx: WebGlContext&, pname: u32) -> i32, bool {
 
 fn query_pixel_and_fb_i32(ctx: WebGlContext&, pname: u32) -> i32, bool {
     if pname == GL_PACK_ALIGNMENT { return ctx.pack_alignment, true; }
+    if pname == GL_UNPACK_ALIGNMENT { return ctx.unpack_alignment, true; }
+    if pname == GL_UNPACK_COLORSPACE_CONVERSION_WEBGL {
+        return ctx.unpack_colorspace_conversion as! i32, true;
+    }
+    guard is_webgl2_context(ctx) else { return 0, false; }
     if pname == GL_PACK_ROW_LENGTH { return ctx.pack_row_length, true; }
     if pname == GL_PACK_SKIP_PIXELS { return ctx.pack_skip_pixels, true; }
     if pname == GL_PACK_SKIP_ROWS { return ctx.pack_skip_rows, true; }
-    if pname == GL_UNPACK_ALIGNMENT { return ctx.unpack_alignment, true; }
     if pname == GL_UNPACK_ROW_LENGTH { return ctx.unpack_row_length, true; }
     if pname == GL_UNPACK_SKIP_PIXELS { return ctx.unpack_skip_pixels, true; }
     if pname == GL_UNPACK_SKIP_ROWS { return ctx.unpack_skip_rows, true; }
     if pname == GL_UNPACK_IMAGE_HEIGHT { return ctx.unpack_image_height, true; }
     if pname == GL_UNPACK_SKIP_IMAGES { return ctx.unpack_skip_images, true; }
-    if pname == GL_UNPACK_COLORSPACE_CONVERSION_WEBGL {
-        return ctx.unpack_colorspace_conversion as! i32, true;
-    }
     if pname == GL_READ_BUFFER {
         if ctx.bound_read_fbo != WEBGL_HANDLE_NONE {
             let fidx, ok = lookup_fbo(ctx, ctx.bound_read_fbo);
@@ -1092,14 +1133,11 @@ fn query_sw_limit_core(ctx: WebGlContext&, pname: u32) -> i32, bool {
         pname == GL_MAX_RENDERBUFFER_SIZE {
         return ctx.limits.max_viewport_width as! i32, true;
     }
-    if pname == GL_MAX_3D_TEXTURE_SIZE || pname == GL_MAX_ARRAY_TEXTURE_LAYERS { return 256, true; }
     if pname == GL_MAX_VERTEX_ATTRIBS { return WEBGL_MAX_VERTEX_ATTRIBS as! i32, true; }
     if pname == GL_MAX_TEXTURE_IMAGE_UNITS || pname == GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS { return 16, true; }
     if pname == GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS { return WEBGL_MAX_TEX_UNITS as! i32, true; }
     if pname == GL_MAX_VERTEX_UNIFORM_VECTORS || pname == GL_MAX_FRAGMENT_UNIFORM_VECTORS { return 256, true; }
     if pname == GL_MAX_VARYING_VECTORS { return 15, true; }
-    if pname == GL_MAX_COLOR_ATTACHMENTS || pname == GL_MAX_DRAW_BUFFERS { return 8, true; }
-    if pname == GL_MAX_SAMPLES { return 4, true; }
     if pname == GL_SUBPIXEL_BITS { return 4, true; }
     if pname == GL_RED_BITS || pname == GL_GREEN_BITS || pname == GL_BLUE_BITS ||
         pname == GL_ALPHA_BITS || pname == GL_STENCIL_BITS { return 8, true; }
@@ -1113,6 +1151,9 @@ fn query_sw_limit_core(ctx: WebGlContext&, pname: u32) -> i32, bool {
 }
 
 fn query_sw_limit_gl2(pname: u32) -> i32, bool {
+    if pname == GL_MAX_3D_TEXTURE_SIZE || pname == GL_MAX_ARRAY_TEXTURE_LAYERS { return 256, true; }
+    if pname == GL_MAX_COLOR_ATTACHMENTS || pname == GL_MAX_DRAW_BUFFERS { return 8, true; }
+    if pname == GL_MAX_SAMPLES { return 4, true; }
     if pname == GL_MAX_UNIFORM_BUFFER_BINDINGS { return WEBGL_MAX_INDEXED_BINDINGS as! i32, true; }
     if pname == GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT { return 256, true; }
     if pname == GL_MAX_VERTEX_UNIFORM_BLOCKS || pname == GL_MAX_FRAGMENT_UNIFORM_BLOCKS { return 12, true; }
@@ -1133,6 +1174,7 @@ fn query_sw_limit_gl2(pname: u32) -> i32, bool {
 fn query_ext_param_i32(ctx: WebGlContext&, pname: u32) -> i32, bool {
     if pname == GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT {
         guard ctx.ext_anisotropic else {
+            ctx.last_query_ok = false;
             record_gl_error(ctx, GL_INVALID_ENUM);
             return 0, true;
         }
@@ -1142,6 +1184,7 @@ fn query_ext_param_i32(ctx: WebGlContext&, pname: u32) -> i32, bool {
     }
     if pname == GL_GPU_DISJOINT_EXT {
         guard is_webgl2_context(ctx) && ctx.ext_disjoint_timer_query else {
+            ctx.last_query_ok = false;
             record_gl_error(ctx, GL_INVALID_ENUM);
             return 0, true;
         }
@@ -1153,7 +1196,8 @@ fn query_ext_param_i32(ctx: WebGlContext&, pname: u32) -> i32, bool {
 }
 
 fn get_parameter_i32(ctx: WebGlContext&, pname: u32) -> i32 {
-    guard context_ready(ctx) else { return 0; }
+    ctx.last_query_ok = true;
+    guard context_ready(ctx) else { ctx.last_query_ok = false; return 0; }
     let v0, ok0 = query_binding_param(ctx, pname);
     if ok0 { return v0; }
     let v1, ok1 = query_pipeline_param_i32(ctx, pname);
@@ -1168,8 +1212,14 @@ fn get_parameter_i32(ctx: WebGlContext&, pname: u32) -> i32 {
     let sw_v, sw_ok = query_sw_limit_core(ctx, pname);
     let gl2_v, gl2_ok = query_sw_limit_gl2(pname);
     guard sw_ok || (gl2_ok && is_webgl2_context(ctx)) else {
+        ctx.last_query_ok = false;
         record_gl_error(ctx, GL_INVALID_ENUM);
         return 0;
+    }
+    if ctx.bound_draw_fbo == WEBGL_HANDLE_NONE {
+        if pname == GL_STENCIL_BITS && !ctx.attrs.stencil { return 0; }
+        if pname == GL_DEPTH_BITS && !ctx.attrs.depth { return 0; }
+        if pname == GL_ALPHA_BITS && !ctx.attrs.alpha { return 0; }
     }
     var tmp: i32[1] = [0];
     if native_get_integerv(ctx.native_handle, pname, tmp[..]) > 0 {
@@ -1179,16 +1229,32 @@ fn get_parameter_i32(ctx: WebGlContext&, pname: u32) -> i32 {
 }
 
 fn get_parameter_i64(ctx: WebGlContext&, pname: u32) -> i64 {
-    guard context_ready(ctx) else { return 0; }
+    ctx.last_query_ok = true;
+    guard context_ready(ctx) else { ctx.last_query_ok = false; return 0; }
+    if pname == GL_TIMESTAMP_EXT {
+        guard is_webgl2_context(ctx) && ctx.ext_disjoint_timer_query else {
+            ctx.last_query_ok = false;
+            record_gl_error(ctx, GL_INVALID_ENUM);
+            return 0;
+        }
+        var tmp: i64[1] = [0];
+        if native_get_integer64v(ctx.native_handle, pname, tmp[..]) > 0 {
+            return tmp[0];
+        }
+        return 0;
+    }
     if pname == GL_MAX_ELEMENT_INDEX || pname == GL_MAX_UNIFORM_BLOCK_SIZE ||
         pname == GL_MAX_COMBINED_VERTEX_UNIFORM_COMPONENTS ||
         pname == GL_MAX_COMBINED_FRAGMENT_UNIFORM_COMPONENTS ||
         pname == GL_MAX_SERVER_WAIT_TIMEOUT || pname == GL_MAX_CLIENT_WAIT_TIMEOUT_WEBGL {
         guard is_webgl2_context(ctx) else {
+            ctx.last_query_ok = false;
             record_gl_error(ctx, GL_INVALID_ENUM);
             return 0;
         }
-        if pname == GL_MAX_CLIENT_WAIT_TIMEOUT_WEBGL { return 0; }
+        if pname == GL_MAX_CLIENT_WAIT_TIMEOUT_WEBGL {
+            return WEBGL2_MAX_CLIENT_WAIT_TIMEOUT_NS as! i64;
+        }
         var tmp: i64[1] = [0];
         if native_get_integer64v(ctx.native_handle, pname, tmp[..]) > 0 {
             return tmp[0];
@@ -1202,19 +1268,26 @@ fn get_parameter_i64(ctx: WebGlContext&, pname: u32) -> i64 {
 }
 
 fn get_parameter_f32(ctx: WebGlContext&, pname: u32) -> f32 {
-    guard context_ready(ctx) else { return 0.0; }
+    ctx.last_query_ok = true;
+    guard context_ready(ctx) else { ctx.last_query_ok = false; return 0.0; }
     if pname == GL_DEPTH_CLEAR_VALUE { return ctx.clear_depth; }
     if pname == GL_LINE_WIDTH { return ctx.line_width; }
     if pname == GL_POLYGON_OFFSET_FACTOR { return ctx.polygon_offset_factor; }
     if pname == GL_POLYGON_OFFSET_UNITS { return ctx.polygon_offset_units; }
     if pname == GL_SAMPLE_COVERAGE_VALUE { return ctx.sample_coverage_value; }
     if pname == GL_MAX_TEXTURE_LOD_BIAS {
+        guard is_webgl2_context(ctx) else {
+            ctx.last_query_ok = false;
+            record_gl_error(ctx, GL_INVALID_ENUM);
+            return 0.0;
+        }
         var tmp: f32[1] = [2.0];
         let _ = native_get_floatv(ctx.native_handle, pname, tmp[..]);
         return tmp[0];
     }
     if pname == GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT {
         guard ctx.ext_anisotropic else {
+            ctx.last_query_ok = false;
             record_gl_error(ctx, GL_INVALID_ENUM);
             return 0.0;
         }
@@ -1222,12 +1295,14 @@ fn get_parameter_f32(ctx: WebGlContext&, pname: u32) -> f32 {
         let _ = native_get_floatv(ctx.native_handle, pname, tmp[..]);
         return tmp[0];
     }
+    ctx.last_query_ok = false;
     record_gl_error(ctx, GL_INVALID_ENUM);
     return 0.0;
 }
 
 fn get_parameter_bool(ctx: WebGlContext&, pname: u32) -> bool {
-    guard context_ready(ctx) else { return false; }
+    ctx.last_query_ok = true;
+    guard context_ready(ctx) else { ctx.last_query_ok = false; return false; }
     let cap_v, cap_ok = lookup_cap_state(ctx, pname);
     if cap_ok { return cap_v; }
     if pname == GL_DEPTH_WRITEMASK { return ctx.depth_mask; }
@@ -1237,6 +1312,7 @@ fn get_parameter_bool(ctx: WebGlContext&, pname: u32) -> bool {
     if pname == GL_SHADER_COMPILER { return true; }
     if pname == GL_GPU_DISJOINT_EXT {
         guard is_webgl2_context(ctx) && ctx.ext_disjoint_timer_query else {
+            ctx.last_query_ok = false;
             record_gl_error(ctx, GL_INVALID_ENUM);
             return false;
         }
@@ -1245,6 +1321,11 @@ fn get_parameter_bool(ctx: WebGlContext&, pname: u32) -> bool {
         return tmp[0] != 0;
     }
     if pname == GL_TRANSFORM_FEEDBACK_ACTIVE || pname == GL_TRANSFORM_FEEDBACK_PAUSED {
+        guard is_webgl2_context(ctx) else {
+            ctx.last_query_ok = false;
+            record_gl_error(ctx, GL_INVALID_ENUM);
+            return false;
+        }
         if ctx.bound_tfb != WEBGL_HANDLE_NONE {
             let tidx, tok = lookup_tfb(ctx, ctx.bound_tfb);
             if tok {
@@ -1254,24 +1335,33 @@ fn get_parameter_bool(ctx: WebGlContext&, pname: u32) -> bool {
                     ctx.tfbs[tidx].paused
                 };
             }
+            return false;
         }
-        return false;
+        return if pname == GL_TRANSFORM_FEEDBACK_ACTIVE {
+            ctx.default_tfb_active
+        } else {
+            ctx.default_tfb_paused
+        };
     }
+    ctx.last_query_ok = false;
     record_gl_error(ctx, GL_INVALID_ENUM);
     return false;
 }
 
 fn get_parameter_str(ctx: WebGlContext&, pname: u32, out: u8[>..]&) -> bool {
+    ctx.last_query_ok = true;
     if out.len > 0 { out.clear(); }
-    guard context_ready(ctx) else { return false; }
+    guard context_ready(ctx) else { ctx.last_query_ok = false; return false; }
     if pname == GL_UNMASKED_VENDOR_WEBGL || pname == GL_UNMASKED_RENDERER_WEBGL {
         guard ctx.ext_debug_renderer_info else {
+            ctx.last_query_ok = false;
             record_gl_error(ctx, GL_INVALID_ENUM);
             return false;
         }
     } else {
         guard pname == GL_VENDOR || pname == GL_RENDERER || pname == GL_VERSION ||
             pname == GL_SHADING_LANGUAGE_VERSION else {
+            ctx.last_query_ok = false;
             record_gl_error(ctx, GL_INVALID_ENUM);
             return false;
         }
@@ -1285,9 +1375,10 @@ fn get_parameter_str(ctx: WebGlContext&, pname: u32, out: u8[>..]&) -> bool {
 }
 
 fn get_parameter_iv(ctx: WebGlContext&, pname: u32, out: i32[:]) -> i32 {
-    guard context_ready(ctx) else { return 0; }
+    ctx.last_query_ok = true;
+    guard context_ready(ctx) else { ctx.last_query_ok = false; return 0; }
     if pname == GL_VIEWPORT {
-        guard out.len >= 4 else { record_gl_error(ctx, GL_INVALID_VALUE); return 0; }
+        guard out.len >= 4 else { ctx.last_query_ok = false; record_gl_error(ctx, GL_INVALID_VALUE); return 0; }
         out[0] = ctx.viewport_x;
         out[1] = ctx.viewport_y;
         out[2] = ctx.viewport_w;
@@ -1295,7 +1386,7 @@ fn get_parameter_iv(ctx: WebGlContext&, pname: u32, out: i32[:]) -> i32 {
         return 4;
     }
     if pname == GL_SCISSOR_BOX {
-        guard out.len >= 4 else { record_gl_error(ctx, GL_INVALID_VALUE); return 0; }
+        guard out.len >= 4 else { ctx.last_query_ok = false; record_gl_error(ctx, GL_INVALID_VALUE); return 0; }
         out[0] = ctx.scissor_x;
         out[1] = ctx.scissor_y;
         out[2] = ctx.scissor_w;
@@ -1303,13 +1394,13 @@ fn get_parameter_iv(ctx: WebGlContext&, pname: u32, out: i32[:]) -> i32 {
         return 4;
     }
     if pname == GL_MAX_VIEWPORT_DIMS {
-        guard out.len >= 2 else { record_gl_error(ctx, GL_INVALID_VALUE); return 0; }
+        guard out.len >= 2 else { ctx.last_query_ok = false; record_gl_error(ctx, GL_INVALID_VALUE); return 0; }
         out[0] = ctx.limits.max_viewport_width as! i32;
         out[1] = ctx.limits.max_viewport_height as! i32;
         return 2;
     }
     if pname == GL_COLOR_WRITEMASK {
-        guard out.len >= 4 else { record_gl_error(ctx, GL_INVALID_VALUE); return 0; }
+        guard out.len >= 4 else { ctx.last_query_ok = false; record_gl_error(ctx, GL_INVALID_VALUE); return 0; }
         out[0] = if ctx.color_mask_r { 1 } else { 0 };
         out[1] = if ctx.color_mask_g { 1 } else { 0 };
         out[2] = if ctx.color_mask_b { 1 } else { 0 };
@@ -1319,18 +1410,18 @@ fn get_parameter_iv(ctx: WebGlContext&, pname: u32, out: i32[:]) -> i32 {
     if pname == GL_COMPRESSED_TEXTURE_FORMATS {
         return 0;
     }
-    guard out.len >= 1 else { record_gl_error(ctx, GL_INVALID_VALUE); return 0; }
-    let prev = ctx.last_error;
+    guard out.len >= 1 else { ctx.last_query_ok = false; record_gl_error(ctx, GL_INVALID_VALUE); return 0; }
     let v = get_parameter_i32(ctx, pname);
-    if prev == GL_NO_ERROR && ctx.last_error != GL_NO_ERROR { return 0; }
+    if !ctx.last_query_ok { return 0; }
     out[0] = v;
     return 1;
 }
 
 fn get_parameter_fv(ctx: WebGlContext&, pname: u32, out: f32[:]) -> i32 {
-    guard context_ready(ctx) else { return 0; }
+    ctx.last_query_ok = true;
+    guard context_ready(ctx) else { ctx.last_query_ok = false; return 0; }
     if pname == GL_COLOR_CLEAR_VALUE {
-        guard out.len >= 4 else { record_gl_error(ctx, GL_INVALID_VALUE); return 0; }
+        guard out.len >= 4 else { ctx.last_query_ok = false; record_gl_error(ctx, GL_INVALID_VALUE); return 0; }
         out[0] = ctx.clear_r;
         out[1] = ctx.clear_g;
         out[2] = ctx.clear_b;
@@ -1338,7 +1429,7 @@ fn get_parameter_fv(ctx: WebGlContext&, pname: u32, out: f32[:]) -> i32 {
         return 4;
     }
     if pname == GL_BLEND_COLOR {
-        guard out.len >= 4 else { record_gl_error(ctx, GL_INVALID_VALUE); return 0; }
+        guard out.len >= 4 else { ctx.last_query_ok = false; record_gl_error(ctx, GL_INVALID_VALUE); return 0; }
         out[0] = ctx.blend_color_r;
         out[1] = ctx.blend_color_g;
         out[2] = ctx.blend_color_b;
@@ -1346,20 +1437,19 @@ fn get_parameter_fv(ctx: WebGlContext&, pname: u32, out: f32[:]) -> i32 {
         return 4;
     }
     if pname == GL_DEPTH_RANGE {
-        guard out.len >= 2 else { record_gl_error(ctx, GL_INVALID_VALUE); return 0; }
+        guard out.len >= 2 else { ctx.last_query_ok = false; record_gl_error(ctx, GL_INVALID_VALUE); return 0; }
         out[0] = ctx.depth_near;
         out[1] = ctx.depth_far;
         return 2;
     }
     if pname == GL_ALIASED_POINT_SIZE_RANGE || pname == GL_ALIASED_LINE_WIDTH_RANGE {
-        guard out.len >= 2 else { record_gl_error(ctx, GL_INVALID_VALUE); return 0; }
+        guard out.len >= 2 else { ctx.last_query_ok = false; record_gl_error(ctx, GL_INVALID_VALUE); return 0; }
         let _ = native_get_floatv(ctx.native_handle, pname, out[0..2]);
         return 2;
     }
-    guard out.len >= 1 else { record_gl_error(ctx, GL_INVALID_VALUE); return 0; }
-    let prev = ctx.last_error;
+    guard out.len >= 1 else { ctx.last_query_ok = false; record_gl_error(ctx, GL_INVALID_VALUE); return 0; }
     let v = get_parameter_f32(ctx, pname);
-    if prev == GL_NO_ERROR && ctx.last_error != GL_NO_ERROR { return 0; }
+    if !ctx.last_query_ok { return 0; }
     out[0] = v;
     return 1;
 }
@@ -1367,19 +1457,23 @@ fn get_parameter_fv(ctx: WebGlContext&, pname: u32, out: f32[:]) -> i32 {
 // ---- Object Parameter & Introspection Queries ------------------------------
 
 fn get_buffer_parameter(ctx: WebGlContext&, target: u32, pname: u32) -> i64 {
-    guard context_ready(ctx) else { return 0; }
-    guard is_valid_buffer_target(target) else {
+    ctx.last_query_ok = true;
+    guard context_ready(ctx) else { ctx.last_query_ok = false; return 0; }
+    guard is_valid_buffer_target_for_ctx(ctx, target) else {
+        ctx.last_query_ok = false;
         record_gl_error(ctx, GL_INVALID_ENUM);
         return 0;
     }
     let bh = bound_buffer_for_target(ctx, target);
     let idx, ok = lookup_buffer(ctx, bh);
     guard ok else {
+        ctx.last_query_ok = false;
         record_gl_error(ctx, GL_INVALID_OPERATION);
         return 0;
     }
     if pname == GL_BUFFER_SIZE { return ctx.buffers[idx].byte_len as! i64; }
     if pname == GL_BUFFER_USAGE { return ctx.buffers[idx].usage; }
+    ctx.last_query_ok = false;
     record_gl_error(ctx, GL_INVALID_ENUM);
     return 0;
 }
@@ -1389,12 +1483,69 @@ fn fbo_attachment_info(fbo: FboSlot&, attachment: u32) -> u32, bool {
         let ci = (attachment - GL_COLOR_ATTACHMENT0) as i64;
         return fbo.color_attachments[ci], fbo.color_is_rbo[ci];
     }
-    if attachment == GL_DEPTH_ATTACHMENT { return fbo.depth_rbo, fbo.depth_is_rbo; }
-    if attachment == GL_STENCIL_ATTACHMENT { return fbo.stencil_rbo, fbo.stencil_is_rbo; }
-    if attachment == GL_DEPTH_STENCIL_ATTACHMENT {
-        return fbo.depth_stencil_rbo, fbo.depth_stencil_is_rbo;
+    if attachment == GL_DEPTH_ATTACHMENT {
+        if fbo.depth_rbo != WEBGL_HANDLE_NONE { return fbo.depth_rbo, fbo.depth_is_rbo; }
+        if fbo.depth_stencil_rbo != WEBGL_HANDLE_NONE {
+            return fbo.depth_stencil_rbo, fbo.depth_stencil_is_rbo;
+        }
+        return WEBGL_HANDLE_NONE, false;
     }
-    return 0, false;
+    if attachment == GL_STENCIL_ATTACHMENT {
+        if fbo.stencil_rbo != WEBGL_HANDLE_NONE { return fbo.stencil_rbo, fbo.stencil_is_rbo; }
+        if fbo.depth_stencil_rbo != WEBGL_HANDLE_NONE {
+            return fbo.depth_stencil_rbo, fbo.depth_stencil_is_rbo;
+        }
+        return WEBGL_HANDLE_NONE, false;
+    }
+    if attachment == GL_DEPTH_STENCIL_ATTACHMENT {
+        if fbo.depth_stencil_rbo != WEBGL_HANDLE_NONE {
+            return fbo.depth_stencil_rbo, fbo.depth_stencil_is_rbo;
+        }
+        if fbo.depth_rbo != WEBGL_HANDLE_NONE &&
+            fbo.depth_rbo == fbo.stencil_rbo &&
+            fbo.depth_is_rbo == fbo.stencil_is_rbo {
+            return fbo.depth_rbo, fbo.depth_is_rbo;
+        }
+        return WEBGL_HANDLE_NONE, false;
+    }
+    return WEBGL_HANDLE_NONE, false;
+}
+
+fn fbo_depth_stencil_mismatch(fbo: FboSlot&) -> bool {
+    if fbo.depth_stencil_rbo != WEBGL_HANDLE_NONE { return false; }
+    if fbo.depth_rbo == WEBGL_HANDLE_NONE && fbo.stencil_rbo == WEBGL_HANDLE_NONE {
+        return false;
+    }
+    return fbo.depth_rbo != fbo.stencil_rbo || fbo.depth_is_rbo != fbo.stencil_is_rbo;
+}
+
+fn is_valid_fbo_attachment_pname(ctx: WebGlContext&, pname: u32) -> bool {
+    if pname == GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE ||
+        pname == GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME ||
+        pname == GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LEVEL ||
+        pname == GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_CUBE_MAP_FACE {
+        return true;
+    }
+    if pname == GL_FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE {
+        return is_webgl2_context(ctx) ||
+            ctx.ext_webgl_color_buffer_float ||
+            ctx.ext_color_buffer_half_float;
+    }
+    if !is_webgl2_context(ctx) { return false; }
+    return pname == GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LAYER ||
+        pname == GL_FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING ||
+        pname == GL_FRAMEBUFFER_ATTACHMENT_RED_SIZE ||
+        pname == GL_FRAMEBUFFER_ATTACHMENT_GREEN_SIZE ||
+        pname == GL_FRAMEBUFFER_ATTACHMENT_BLUE_SIZE ||
+        pname == GL_FRAMEBUFFER_ATTACHMENT_ALPHA_SIZE ||
+        pname == GL_FRAMEBUFFER_ATTACHMENT_DEPTH_SIZE ||
+        pname == GL_FRAMEBUFFER_ATTACHMENT_STENCIL_SIZE;
+}
+
+fn is_texture_only_attachment_pname(pname: u32) -> bool {
+    return pname == GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LEVEL ||
+        pname == GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_CUBE_MAP_FACE ||
+        pname == GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LAYER;
 }
 
 fn sw_fbo_attachment_detail(attachment: u32, pname: u32) -> i32, bool {
@@ -1439,40 +1590,88 @@ fn sw_default_fbo_attachment_detail(attachment: u32, pname: u32) -> i32, bool {
     return 0, false;
 }
 
+fn default_fbo_attachment_exists(ctx: WebGlContext&, attachment: u32) -> bool {
+    if attachment == GL_BACK { return true; }
+    if attachment == GL_DEPTH { return ctx.attrs.depth; }
+    if attachment == GL_STENCIL { return ctx.attrs.stencil; }
+    return false;
+}
+
+fn get_default_fbo_attachment_param(
+    ctx:        WebGlContext&,
+    target:     u32,
+    attachment: u32,
+    pname:      u32,
+) -> i32 {
+    guard is_webgl2_context(ctx) else {
+        ctx.last_query_ok = false;
+        record_gl_error(ctx, GL_INVALID_OPERATION);
+        return 0;
+    }
+    guard attachment == GL_BACK || attachment == GL_DEPTH || attachment == GL_STENCIL else {
+        ctx.last_query_ok = false;
+        record_gl_error(ctx, GL_INVALID_ENUM);
+        return 0;
+    }
+    let exists = default_fbo_attachment_exists(ctx, attachment);
+    if pname == GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE {
+        return if exists { GL_FRAMEBUFFER_DEFAULT as! i32 } else { GL_NONE as! i32 };
+    }
+    let def_v, def_ok = sw_default_fbo_attachment_detail(attachment, pname);
+    guard def_ok else {
+        ctx.last_query_ok = false;
+        record_gl_error(ctx, GL_INVALID_ENUM);
+        return 0;
+    }
+    guard exists else {
+        ctx.last_query_ok = false;
+        record_gl_error(ctx, GL_INVALID_OPERATION);
+        return 0;
+    }
+    if ctx.active_backend != WebGlActiveBackend.SoftwareNull {
+        return native_get_framebuffer_attachment_param(ctx.native_handle, target, attachment, pname);
+    }
+    return def_v;
+}
+
 fn get_framebuffer_attachment_parameter(
     ctx:        WebGlContext&,
     target:     u32,
     attachment: u32,
     pname:      u32,
 ) -> i32 {
-    guard context_ready(ctx) else { return 0; }
-    guard is_valid_fbo_target(target) else {
+    ctx.last_query_ok = true;
+    guard context_ready(ctx) else { ctx.last_query_ok = false; return 0; }
+    guard is_valid_fbo_target_for_ctx(ctx, target) else {
+        ctx.last_query_ok = false;
         record_gl_error(ctx, GL_INVALID_ENUM);
         return 0;
     }
     let fbo_h = if target == GL_READ_FRAMEBUFFER { ctx.bound_read_fbo } else { ctx.bound_draw_fbo };
     if fbo_h == WEBGL_HANDLE_NONE {
-        guard attachment == GL_BACK || attachment == GL_DEPTH || attachment == GL_STENCIL else {
-            record_gl_error(ctx, GL_INVALID_ENUM);
-            return 0;
-        }
-        if pname == GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE { return GL_FRAMEBUFFER_DEFAULT as! i32; }
-        let def_v, def_ok = sw_default_fbo_attachment_detail(attachment, pname);
-        guard def_ok else {
-            record_gl_error(ctx, GL_INVALID_ENUM);
-            return 0;
-        }
-        if ctx.active_backend != WebGlActiveBackend.SoftwareNull {
-            return native_get_framebuffer_attachment_param(ctx.native_handle, target, attachment, pname);
-        }
-        return def_v;
+        return get_default_fbo_attachment_param(ctx, target, attachment, pname);
     }
-    guard is_valid_fbo_attachment(attachment) else {
+    guard is_valid_fbo_attachment_for_ctx(ctx, attachment) else {
+        ctx.last_query_ok = false;
+        record_gl_error(ctx, GL_INVALID_ENUM);
+        return 0;
+    }
+    if !is_webgl2_context(ctx) && !is_valid_fbo_attachment_pname(ctx, pname) {
+        ctx.last_query_ok = false;
         record_gl_error(ctx, GL_INVALID_ENUM);
         return 0;
     }
     let fidx, fok = lookup_fbo(ctx, fbo_h);
-    guard fok else { record_gl_error(ctx, GL_INVALID_OPERATION); return 0; }
+    guard fok else {
+        ctx.last_query_ok = false;
+        record_gl_error(ctx, GL_INVALID_OPERATION);
+        return 0;
+    }
+    if attachment == GL_DEPTH_STENCIL_ATTACHMENT && fbo_depth_stencil_mismatch(ctx.fbos[fidx]) {
+        ctx.last_query_ok = false;
+        record_gl_error(ctx, GL_INVALID_OPERATION);
+        return 0;
+    }
     let att_h, is_rbo = fbo_attachment_info(ctx.fbos[fidx], attachment);
     if pname == GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE {
         if att_h == WEBGL_HANDLE_NONE { return GL_NONE as! i32; }
@@ -1482,11 +1681,29 @@ fn get_framebuffer_attachment_parameter(
         return att_h as! i32;
     }
     guard att_h != WEBGL_HANDLE_NONE else {
+        ctx.last_query_ok = false;
         record_gl_error(ctx, GL_INVALID_OPERATION);
+        return 0;
+    }
+    guard is_valid_fbo_attachment_pname(ctx, pname) else {
+        ctx.last_query_ok = false;
+        record_gl_error(ctx, GL_INVALID_ENUM);
+        return 0;
+    }
+    if attachment == GL_DEPTH_STENCIL_ATTACHMENT &&
+        pname == GL_FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE {
+        ctx.last_query_ok = false;
+        record_gl_error(ctx, GL_INVALID_OPERATION);
+        return 0;
+    }
+    if is_rbo && is_texture_only_attachment_pname(pname) {
+        ctx.last_query_ok = false;
+        record_gl_error(ctx, GL_INVALID_ENUM);
         return 0;
     }
     let sw_v, sw_ok = sw_fbo_attachment_detail(attachment, pname);
     guard sw_ok else {
+        ctx.last_query_ok = false;
         record_gl_error(ctx, GL_INVALID_ENUM);
         return 0;
     }
@@ -1499,12 +1716,15 @@ fn get_framebuffer_attachment_parameter(
 fn rbo_format_channel_bits(fmt: u32, pname: u32) -> i32 {
     if pname == GL_RENDERBUFFER_DEPTH_SIZE {
         if fmt == GL_DEPTH_COMPONENT16 { return 16; }
-        if fmt == GL_DEPTH_COMPONENT24 || fmt == GL_DEPTH24_STENCIL8 { return 24; }
+        if fmt == GL_DEPTH_COMPONENT24 || fmt == GL_DEPTH24_STENCIL8 || fmt == GL_DEPTH_STENCIL {
+            return 24;
+        }
         if fmt == GL_DEPTH_COMPONENT32F || fmt == GL_DEPTH32F_STENCIL8 { return 32; }
         return 0;
     }
     if pname == GL_RENDERBUFFER_STENCIL_SIZE {
-        if fmt == GL_STENCIL_INDEX8 || fmt == GL_DEPTH24_STENCIL8 || fmt == GL_DEPTH32F_STENCIL8 {
+        if fmt == GL_STENCIL_INDEX8 || fmt == GL_DEPTH24_STENCIL8 ||
+            fmt == GL_DEPTH32F_STENCIL8 || fmt == GL_DEPTH_STENCIL {
             return 8;
         }
         return 0;
@@ -1519,13 +1739,16 @@ fn rbo_format_channel_bits(fmt: u32, pname: u32) -> i32 {
 }
 
 fn get_renderbuffer_parameter(ctx: WebGlContext&, target: u32, pname: u32) -> i32 {
-    guard context_ready(ctx) else { return 0; }
+    ctx.last_query_ok = true;
+    guard context_ready(ctx) else { ctx.last_query_ok = false; return 0; }
     guard target == GL_RENDERBUFFER else {
+        ctx.last_query_ok = false;
         record_gl_error(ctx, GL_INVALID_ENUM);
         return 0;
     }
     let idx, ok = lookup_rbo(ctx, ctx.bound_rbo);
     guard ok else {
+        ctx.last_query_ok = false;
         record_gl_error(ctx, GL_INVALID_OPERATION);
         return 0;
     }
@@ -1533,25 +1756,36 @@ fn get_renderbuffer_parameter(ctx: WebGlContext&, target: u32, pname: u32) -> i3
     if pname == GL_RENDERBUFFER_WIDTH { return r.width as! i32; }
     if pname == GL_RENDERBUFFER_HEIGHT { return r.height as! i32; }
     if pname == GL_RENDERBUFFER_INTERNAL_FORMAT { return r.internal_format as! i32; }
-    if pname == GL_RENDERBUFFER_SAMPLES { return r.samples as! i32; }
+    if pname == GL_RENDERBUFFER_SAMPLES {
+        guard is_webgl2_context(ctx) else {
+            ctx.last_query_ok = false;
+            record_gl_error(ctx, GL_INVALID_ENUM);
+            return 0;
+        }
+        return r.samples as! i32;
+    }
     if pname == GL_RENDERBUFFER_RED_SIZE || pname == GL_RENDERBUFFER_GREEN_SIZE ||
         pname == GL_RENDERBUFFER_BLUE_SIZE || pname == GL_RENDERBUFFER_ALPHA_SIZE ||
         pname == GL_RENDERBUFFER_DEPTH_SIZE || pname == GL_RENDERBUFFER_STENCIL_SIZE {
         return rbo_format_channel_bits(r.internal_format, pname);
     }
+    ctx.last_query_ok = false;
     record_gl_error(ctx, GL_INVALID_ENUM);
     return 0;
 }
 
 fn get_tex_parameter_i32(ctx: WebGlContext&, target: u32, pname: u32) -> i32 {
-    guard context_ready(ctx) else { return 0; }
-    guard is_valid_texture_target(target) else {
+    ctx.last_query_ok = true;
+    guard context_ready(ctx) else { ctx.last_query_ok = false; return 0; }
+    guard is_valid_texture_target_for_ctx(ctx, target) else {
+        ctx.last_query_ok = false;
         record_gl_error(ctx, GL_INVALID_ENUM);
         return 0;
     }
     let th = bound_texture_for_target(ctx, target);
     let idx, ok = lookup_texture(ctx, th);
     guard ok else {
+        ctx.last_query_ok = false;
         record_gl_error(ctx, GL_INVALID_OPERATION);
         return 0;
     }
@@ -1560,40 +1794,50 @@ fn get_tex_parameter_i32(ctx: WebGlContext&, target: u32, pname: u32) -> i32 {
     if pname == GL_TEXTURE_MAG_FILTER { return t.mag_filter as! i32; }
     if pname == GL_TEXTURE_WRAP_S { return t.wrap_s as! i32; }
     if pname == GL_TEXTURE_WRAP_T { return t.wrap_t as! i32; }
-    if pname == GL_TEXTURE_WRAP_R { return t.wrap_r as! i32; }
-    if pname == GL_TEXTURE_BASE_LEVEL { return t.base_level; }
-    if pname == GL_TEXTURE_MAX_LEVEL { return t.max_level; }
-    if pname == GL_TEXTURE_COMPARE_MODE { return t.compare_mode as! i32; }
-    if pname == GL_TEXTURE_COMPARE_FUNC { return t.compare_func as! i32; }
-    if pname == GL_TEXTURE_IMMUTABLE_FORMAT { return if t.immutable { 1 } else { 0 }; }
-    if pname == GL_TEXTURE_IMMUTABLE_LEVELS { return t.levels as! i32; }
     if pname == GL_TEXTURE_MAX_ANISOTROPY_EXT {
         guard ctx.ext_anisotropic else {
+            ctx.last_query_ok = false;
             record_gl_error(ctx, GL_INVALID_ENUM);
             return 0;
         }
         return t.max_anisotropy as! i32;
     }
+    if is_webgl2_context(ctx) {
+        if pname == GL_TEXTURE_WRAP_R { return t.wrap_r as! i32; }
+        if pname == GL_TEXTURE_BASE_LEVEL { return t.base_level; }
+        if pname == GL_TEXTURE_MAX_LEVEL { return t.max_level; }
+        if pname == GL_TEXTURE_COMPARE_MODE { return t.compare_mode as! i32; }
+        if pname == GL_TEXTURE_COMPARE_FUNC { return t.compare_func as! i32; }
+        if pname == GL_TEXTURE_IMMUTABLE_FORMAT { return if t.immutable { 1 } else { 0 }; }
+        if pname == GL_TEXTURE_IMMUTABLE_LEVELS { return t.levels as! i32; }
+    }
+    ctx.last_query_ok = false;
     record_gl_error(ctx, GL_INVALID_ENUM);
     return 0;
 }
 
 fn get_tex_parameter_f32(ctx: WebGlContext&, target: u32, pname: u32) -> f32 {
-    guard context_ready(ctx) else { return 0.0; }
-    guard is_valid_texture_target(target) else {
+    ctx.last_query_ok = true;
+    guard context_ready(ctx) else { ctx.last_query_ok = false; return 0.0; }
+    guard is_valid_texture_target_for_ctx(ctx, target) else {
+        ctx.last_query_ok = false;
         record_gl_error(ctx, GL_INVALID_ENUM);
         return 0.0;
     }
     let th = bound_texture_for_target(ctx, target);
     let idx, ok = lookup_texture(ctx, th);
     guard ok else {
+        ctx.last_query_ok = false;
         record_gl_error(ctx, GL_INVALID_OPERATION);
         return 0.0;
     }
-    if pname == GL_TEXTURE_MIN_LOD { return ctx.textures[idx].min_lod; }
-    if pname == GL_TEXTURE_MAX_LOD { return ctx.textures[idx].max_lod; }
+    if is_webgl2_context(ctx) {
+        if pname == GL_TEXTURE_MIN_LOD { return ctx.textures[idx].min_lod; }
+        if pname == GL_TEXTURE_MAX_LOD { return ctx.textures[idx].max_lod; }
+    }
     if pname == GL_TEXTURE_MAX_ANISOTROPY_EXT {
         guard ctx.ext_anisotropic else {
+            ctx.last_query_ok = false;
             record_gl_error(ctx, GL_INVALID_ENUM);
             return 0.0;
         }
@@ -1603,29 +1847,32 @@ fn get_tex_parameter_f32(ctx: WebGlContext&, target: u32, pname: u32) -> f32 {
 }
 
 fn get_shader_parameter(ctx: WebGlContext&, shader: u32, pname: u32) -> i32 {
-    guard context_ready(ctx) else { return 0; }
+    ctx.last_query_ok = true;
+    guard context_ready(ctx) else { ctx.last_query_ok = false; return 0; }
     let idx, ok = lookup_shader(ctx, shader);
     guard ok else {
-        record_gl_error(ctx, GL_INVALID_OPERATION);
+        ctx.last_query_ok = false;
+        let code = if is_same_ctx_deleted_handle(shader, ctx.shaders.len) {
+            GL_INVALID_VALUE
+        } else {
+            GL_INVALID_OPERATION
+        };
+        record_gl_error(ctx, code);
         return 0;
     }
     let s .= ctx.shaders[idx];
     if pname == GL_SHADER_TYPE { return s.shader_type as! i32; }
-    if pname == GL_DELETE_STATUS { return 0; }
+    if pname == GL_DELETE_STATUS { return if s.delete_pending { 1 } else { 0 }; }
     if pname == GL_COMPILE_STATUS { return if s.compile_ok { 1 } else { 0 }; }
-    if pname == GL_SHADER_SOURCE_LENGTH {
-        return if s.source_len > 0 { (s.source_len + 1) as! i32 } else { 0 };
-    }
-    if pname == GL_INFO_LOG_LENGTH {
-        return native_get_shader_iv(ctx.native_handle, s.native_id, pname);
-    }
     if pname == GL_COMPLETION_STATUS_KHR {
         guard ctx.ext_parallel_shader_compile else {
+            ctx.last_query_ok = false;
             record_gl_error(ctx, GL_INVALID_ENUM);
             return 0;
         }
         return native_get_shader_iv(ctx.native_handle, s.native_id, pname);
     }
+    ctx.last_query_ok = false;
     record_gl_error(ctx, GL_INVALID_ENUM);
     return 0;
 }
@@ -1662,7 +1909,12 @@ fn get_shader_source(ctx: WebGlContext&, shader: u32, out: u8[>..]&) -> bool {
     guard context_ready(ctx) else { return false; }
     let idx, ok = lookup_shader(ctx, shader);
     guard ok else {
-        record_gl_error(ctx, GL_INVALID_OPERATION);
+        let code = if is_same_ctx_deleted_handle(shader, ctx.shaders.len) {
+            GL_INVALID_VALUE
+        } else {
+            GL_INVALID_OPERATION
+        };
+        record_gl_error(ctx, code);
         return false;
     }
     let nid = ctx.shaders[idx].native_id;
@@ -1680,14 +1932,21 @@ fn get_shader_source(ctx: WebGlContext&, shader: u32, out: u8[>..]&) -> bool {
 }
 
 fn get_program_parameter(ctx: WebGlContext&, prog: u32, pname: u32) -> i32 {
-    guard context_ready(ctx) else { return 0; }
+    ctx.last_query_ok = true;
+    guard context_ready(ctx) else { ctx.last_query_ok = false; return 0; }
     let pidx, ok = lookup_program(ctx, prog);
     guard ok else {
-        record_gl_error(ctx, GL_INVALID_OPERATION);
+        ctx.last_query_ok = false;
+        let code = if is_same_ctx_deleted_handle(prog, ctx.programs.len) {
+            GL_INVALID_VALUE
+        } else {
+            GL_INVALID_OPERATION
+        };
+        record_gl_error(ctx, code);
         return 0;
     }
     let p .= ctx.programs[pidx];
-    if pname == GL_DELETE_STATUS { return 0; }
+    if pname == GL_DELETE_STATUS { return if p.delete_pending { 1 } else { 0 }; }
     if pname == GL_LINK_STATUS { return if p.link_ok { 1 } else { 0 }; }
     if pname == GL_VALIDATE_STATUS { return if p.validate_ok { 1 } else { 0 }; }
     if pname == GL_ATTACHED_SHADERS {
@@ -1696,28 +1955,57 @@ fn get_program_parameter(ctx: WebGlContext&, prog: u32, pname: u32) -> i32 {
         if p.fragment_shader != 0 { n += 1; }
         return n;
     }
-    if pname == GL_TRANSFORM_FEEDBACK_BUFFER_MODE { return p.tf_buffer_mode as! i32; }
-    if pname == GL_TRANSFORM_FEEDBACK_VARYINGS { return p.tf_varying_count as! i32; }
-    if pname == GL_ACTIVE_ATTRIBUTES || pname == GL_ACTIVE_UNIFORMS ||
-        pname == GL_ACTIVE_UNIFORM_BLOCKS || pname == GL_INFO_LOG_LENGTH {
+    if pname == GL_ACTIVE_ATTRIBUTES || pname == GL_ACTIVE_UNIFORMS {
         return native_get_program_iv(ctx.native_handle, p.native_id, pname);
     }
-    if pname == GL_COMPLETION_STATUS_KHR {
-        guard ctx.ext_parallel_shader_compile else {
+    if pname == GL_ACTIVE_UNIFORM_BLOCKS {
+        guard is_webgl2_context(ctx) else {
+            ctx.last_query_ok = false;
             record_gl_error(ctx, GL_INVALID_ENUM);
             return 0;
         }
         return native_get_program_iv(ctx.native_handle, p.native_id, pname);
     }
+    if pname == GL_TRANSFORM_FEEDBACK_BUFFER_MODE || pname == GL_TRANSFORM_FEEDBACK_VARYINGS {
+        guard is_webgl2_context(ctx) else {
+            ctx.last_query_ok = false;
+            record_gl_error(ctx, GL_INVALID_ENUM);
+            return 0;
+        }
+        if ctx.active_backend != WebGlActiveBackend.SoftwareNull {
+            return native_get_program_iv(ctx.native_handle, p.native_id, pname);
+        }
+        return if pname == GL_TRANSFORM_FEEDBACK_BUFFER_MODE {
+            p.tf_buffer_mode as! i32
+        } else {
+            p.tf_varying_count as! i32
+        };
+    }
+    if pname == GL_COMPLETION_STATUS_KHR {
+        guard ctx.ext_parallel_shader_compile else {
+            ctx.last_query_ok = false;
+            record_gl_error(ctx, GL_INVALID_ENUM);
+            return 0;
+        }
+        return native_get_program_iv(ctx.native_handle, p.native_id, pname);
+    }
+    ctx.last_query_ok = false;
     record_gl_error(ctx, GL_INVALID_ENUM);
     return 0;
 }
 
 fn get_attached_shaders(ctx: WebGlContext&, prog: u32, out: u32[:]) -> i32 {
-    guard context_ready(ctx) else { return 0; }
+    ctx.last_query_ok = true;
+    guard context_ready(ctx) else { ctx.last_query_ok = false; return 0; }
     let pidx, ok = lookup_program(ctx, prog);
     guard ok else {
-        record_gl_error(ctx, GL_INVALID_OPERATION);
+        ctx.last_query_ok = false;
+        let code = if is_same_ctx_deleted_handle(prog, ctx.programs.len) {
+            GL_INVALID_VALUE
+        } else {
+            GL_INVALID_OPERATION
+        };
+        record_gl_error(ctx, code);
         return 0;
     }
     let p .= ctx.programs[pidx];
@@ -1745,7 +2033,12 @@ fn get_active_attrib(
     guard context_ready(ctx) else { return false; }
     let pidx, ok = lookup_program(ctx, prog);
     guard ok else {
-        record_gl_error(ctx, GL_INVALID_OPERATION);
+        let code = if is_same_ctx_deleted_handle(prog, ctx.programs.len) {
+            GL_INVALID_VALUE
+        } else {
+            GL_INVALID_OPERATION
+        };
+        record_gl_error(ctx, code);
         return false;
     }
     var buf: u8[256] = [0; 256];
@@ -1777,7 +2070,12 @@ fn get_active_uniform(
     guard context_ready(ctx) else { return false; }
     let pidx, ok = lookup_program(ctx, prog);
     guard ok else {
-        record_gl_error(ctx, GL_INVALID_OPERATION);
+        let code = if is_same_ctx_deleted_handle(prog, ctx.programs.len) {
+            GL_INVALID_VALUE
+        } else {
+            GL_INVALID_OPERATION
+        };
+        record_gl_error(ctx, code);
         return false;
     }
     var buf: u8[256] = [0; 256];
@@ -1800,7 +2098,16 @@ fn get_active_uniform(
 fn get_uniform_fv(ctx: WebGlContext&, prog: u32, loc: i32, out: f32[:]) -> bool {
     guard context_ready(ctx) else { return false; }
     let pidx, ok = lookup_program(ctx, prog);
-    guard ok && ctx.programs[pidx].link_ok && loc >= 0 else {
+    guard ok else {
+        let code = if is_same_ctx_deleted_handle(prog, ctx.programs.len) {
+            GL_INVALID_VALUE
+        } else {
+            GL_INVALID_OPERATION
+        };
+        record_gl_error(ctx, code);
+        return false;
+    }
+    guard ctx.programs[pidx].link_ok && loc >= 0 else {
         record_gl_error(ctx, GL_INVALID_OPERATION);
         return false;
     }
@@ -1814,7 +2121,16 @@ fn get_uniform_fv(ctx: WebGlContext&, prog: u32, loc: i32, out: f32[:]) -> bool 
 fn get_uniform_iv(ctx: WebGlContext&, prog: u32, loc: i32, out: i32[:]) -> bool {
     guard context_ready(ctx) else { return false; }
     let pidx, ok = lookup_program(ctx, prog);
-    guard ok && ctx.programs[pidx].link_ok && loc >= 0 else {
+    guard ok else {
+        let code = if is_same_ctx_deleted_handle(prog, ctx.programs.len) {
+            GL_INVALID_VALUE
+        } else {
+            GL_INVALID_OPERATION
+        };
+        record_gl_error(ctx, code);
+        return false;
+    }
+    guard ctx.programs[pidx].link_ok && loc >= 0 else {
         record_gl_error(ctx, GL_INVALID_OPERATION);
         return false;
     }
@@ -1832,7 +2148,16 @@ fn get_uniform_uiv(ctx: WebGlContext&, prog: u32, loc: i32, out: u32[:]) -> bool
         return false;
     }
     let pidx, ok = lookup_program(ctx, prog);
-    guard ok && ctx.programs[pidx].link_ok && loc >= 0 else {
+    guard ok else {
+        let code = if is_same_ctx_deleted_handle(prog, ctx.programs.len) {
+            GL_INVALID_VALUE
+        } else {
+            GL_INVALID_OPERATION
+        };
+        record_gl_error(ctx, code);
+        return false;
+    }
+    guard ctx.programs[pidx].link_ok && loc >= 0 else {
         record_gl_error(ctx, GL_INVALID_OPERATION);
         return false;
     }
@@ -1846,27 +2171,42 @@ fn get_uniform_uiv(ctx: WebGlContext&, prog: u32, loc: i32, out: u32[:]) -> bool
 // ---- Vertex Attribute Queries ----------------------------------------------
 
 fn read_attrib_field_i32(ctx: WebGlContext&, a: VertexAttribState&, pname: u32) -> i32 {
-    if pname == GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING { return a.buffer as! i32; }
+    if pname == GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING {
+        if a.buffer == WEBGL_HANDLE_NONE { return 0; }
+        let _, ok = lookup_buffer_retained(ctx, a.buffer);
+        return if ok { a.buffer as! i32 } else { 0 };
+    }
     if pname == GL_VERTEX_ATTRIB_ARRAY_ENABLED { return if a.enabled { 1 } else { 0 }; }
     if pname == GL_VERTEX_ATTRIB_ARRAY_SIZE { return a.size; }
     if pname == GL_VERTEX_ATTRIB_ARRAY_STRIDE { return a.stride; }
     if pname == GL_VERTEX_ATTRIB_ARRAY_TYPE { return a.data_type as! i32; }
     if pname == GL_VERTEX_ATTRIB_ARRAY_NORMALIZED { return if a.normalized { 1 } else { 0 }; }
     if pname == GL_VERTEX_ATTRIB_ARRAY_INTEGER {
-        guard is_webgl2_context(ctx) else { record_gl_error(ctx, GL_INVALID_ENUM); return 0; }
+        guard is_webgl2_context(ctx) else {
+            ctx.last_query_ok = false;
+            record_gl_error(ctx, GL_INVALID_ENUM);
+            return 0;
+        }
         return if a.integer { 1 } else { 0 };
     }
     if pname == GL_VERTEX_ATTRIB_ARRAY_DIVISOR {
-        guard is_webgl2_context(ctx) else { record_gl_error(ctx, GL_INVALID_ENUM); return 0; }
+        guard is_webgl2_context(ctx) || ctx.ext_instanced_arrays else {
+            ctx.last_query_ok = false;
+            record_gl_error(ctx, GL_INVALID_ENUM);
+            return 0;
+        }
         return a.divisor as! i32;
     }
+    ctx.last_query_ok = false;
     record_gl_error(ctx, GL_INVALID_ENUM);
     return 0;
 }
 
 fn get_vertex_attrib_i32(ctx: WebGlContext&, index: u32, pname: u32) -> i32 {
-    guard context_ready(ctx) else { return 0; }
+    ctx.last_query_ok = true;
+    guard context_ready(ctx) else { ctx.last_query_ok = false; return 0; }
     guard index < WEBGL_MAX_VERTEX_ATTRIBS else {
+        ctx.last_query_ok = false;
         record_gl_error(ctx, GL_INVALID_VALUE);
         return 0;
     }
@@ -1919,12 +2259,15 @@ fn get_vertex_attrib_uiv(ctx: WebGlContext&, index: u32, pname: u32, out: u32[:]
 }
 
 fn get_vertex_attrib_offset(ctx: WebGlContext&, index: u32, pname: u32) -> u64 {
-    guard context_ready(ctx) else { return 0; }
+    ctx.last_query_ok = true;
+    guard context_ready(ctx) else { ctx.last_query_ok = false; return 0; }
     guard index < WEBGL_MAX_VERTEX_ATTRIBS else {
+        ctx.last_query_ok = false;
         record_gl_error(ctx, GL_INVALID_VALUE);
         return 0;
     }
     guard pname == GL_VERTEX_ATTRIB_ARRAY_POINTER else {
+        ctx.last_query_ok = false;
         record_gl_error(ctx, GL_INVALID_ENUM);
         return 0;
     }

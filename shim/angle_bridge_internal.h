@@ -258,6 +258,7 @@ typedef void         *WebGlSync;
 #define WEBGL_GL_DEPTH24_STENCIL8                    0x88F0u
 #define WEBGL_GL_STENCIL_INDEX8                      0x8D48u
 #define WEBGL_GL_RGBA8                               0x8058u
+#define WEBGL_GL_MAX_COLOR_ATTACHMENTS               0x8CDFu
 #define WEBGL_GL_MAX_SAMPLES                         0x8D57u
 #define WEBGL_GL_RASTERIZER_DISCARD                  0x8C89u
 #define WEBGL_GL_FRONT                               0x0404u
@@ -279,6 +280,7 @@ typedef void         *WebGlSync;
 #define WEBGL_GL_UNPACK_FLIP_Y_WEBGL                 0x9240u
 #define WEBGL_GL_UNPACK_PREMULTIPLY_ALPHA_WEBGL      0x9241u
 #define WEBGL_GL_ACTIVE_UNIFORMS                     0x8B86u
+#define WEBGL_GL_ACTIVE_ATTRIBUTES                   0x8B89u
 
 enum {
     WEBGL_REQ_AUTO_ANGLE    = 0,
@@ -298,7 +300,8 @@ enum {
     WEBGL_ATTR_STENCIL                 = 1u << 2,
     WEBGL_ATTR_ANTIALIAS               = 1u << 3,
     WEBGL_ATTR_PREMULTIPLIED_ALPHA     = 1u << 4,
-    WEBGL_ATTR_PRESERVE_DRAWING_BUFFER = 1u << 5
+    WEBGL_ATTR_PRESERVE_DRAWING_BUFFER = 1u << 5,
+    WEBGL_ATTR_VERSION_1               = 1u << 6
 };
 
 enum {
@@ -598,6 +601,13 @@ typedef struct {
     void            (WEBGL_APIENTRY *glMultiDrawElementsANGLE)(WebGlEnum mode, const WebGlSizei *counts, WebGlEnum type, const void *const *indices, WebGlSizei drawcount);
     void            (WEBGL_APIENTRY *glMultiDrawArraysInstancedANGLE)(WebGlEnum mode, const WebGlInt *firsts, const WebGlSizei *counts, const WebGlSizei *instanceCounts, WebGlSizei drawcount);
     void            (WEBGL_APIENTRY *glMultiDrawElementsInstancedANGLE)(WebGlEnum mode, const WebGlSizei *counts, WebGlEnum type, const void *const *indices, const WebGlSizei *instanceCounts, WebGlSizei drawcount);
+    void            (WEBGL_APIENTRY *glGenVertexArraysOES)(WebGlSizei n, WebGlUint *arrays);
+    void            (WEBGL_APIENTRY *glDeleteVertexArraysOES)(WebGlSizei n, const WebGlUint *arrays);
+    void            (WEBGL_APIENTRY *glBindVertexArrayOES)(WebGlUint array);
+    WebGlBoolean    (WEBGL_APIENTRY *glIsVertexArrayOES)(WebGlUint array);
+    void            (WEBGL_APIENTRY *glVertexAttribDivisorANGLE)(WebGlUint index, WebGlUint divisor);
+    void            (WEBGL_APIENTRY *glDrawArraysInstancedANGLE)(WebGlEnum mode, WebGlInt first, WebGlSizei count, WebGlSizei primcount);
+    void            (WEBGL_APIENTRY *glDrawElementsInstancedANGLE)(WebGlEnum mode, WebGlSizei count, WebGlEnum type, const void *indices, WebGlSizei primcount);
 } WebGlGlesApi;
 
 // ============================================================================
@@ -761,6 +771,7 @@ typedef struct {
     int             active;
     uint32_t        generation;
     int32_t         backend_kind;
+    uint32_t        webgl_version;
     uint32_t        width;
     uint32_t        height;
     uint32_t        attr_flags;
