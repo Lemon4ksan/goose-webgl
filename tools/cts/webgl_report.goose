@@ -24,7 +24,7 @@ fn print_kv_str(label: const u8[:], value: const u8[:]) {
 
 fn print_kv_i64(label: const u8[:], value: i64) {
     var buf: u8[>..] = [];
-    format_int(buf, value);
+    format_int(buf, value, 10, 0, ' ');
     print_kv_str(label, buf[..]);
 }
 
@@ -41,9 +41,9 @@ fn print_kv_bool(label: const u8[:], value: bool) {
 fn print_kv_i32_pair(label: const u8[:], a: i32, b: i32) {
     var buf: u8[>..] = [];
     buf.push('[');
-    format_int(buf, a);
+    format_int(buf, a, 10, 0, ' ');
     buf.append(", ");
-    format_int(buf, b);
+    format_int(buf, b, 10, 0, ' ');
     buf.push(']');
     print_kv_str(label, buf[..]);
 }
@@ -102,11 +102,11 @@ fn print_precision(
     }
     var buf: u8[>..] = [];
     buf.append("range=[-2^");
-    format_int(buf, rmin);
+    format_int(buf, rmin, 10, 0, ' ');
     buf.append(", 2^");
-    format_int(buf, rmax);
+    format_int(buf, rmax, 10, 0, ' ');
     buf.append("], precision=");
-    format_int(buf, prec);
+    format_int(buf, prec, 10, 0, ' ');
     print_kv_str(label, buf[..]);
 }
 

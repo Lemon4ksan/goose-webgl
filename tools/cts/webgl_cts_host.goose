@@ -132,14 +132,14 @@ fn reply_err(msg: const u8[:]) {
 fn reply_i64(v: i64) {
     var out: u8[>..] = [];
     out.append("OK\t");
-    format_int(out, v);
+    format_int(out, v, 10, 0, ' ');
     send_line(out);
 }
 
 fn reply_u64(v: u64) {
     var out: u8[>..] = [];
     out.append("OK\t");
-    format_uint(out, v);
+    format_uint(out, v, 10, 0, ' ');
     send_line(out);
 }
 
@@ -156,7 +156,7 @@ fn reply_opt_i64(ok: bool, v: i64) {
     }
     var out: u8[>..] = [];
     out.append("OK\t1\t");
-    format_int(out, v);
+    format_int(out, v, 10, 0, ' ');
     send_line(out);
 }
 
@@ -168,7 +168,7 @@ fn reply_opt_u64(ok: bool, v: u64) {
     }
     var out: u8[>..] = [];
     out.append("OK\t1\t");
-    format_uint(out, v);
+    format_uint(out, v, 10, 0, ' ');
     send_line(out);
 }
 
@@ -180,7 +180,7 @@ fn reply_opt_f32(ok: bool, v: f32) {
     }
     var out: u8[>..] = [];
     out.append("OK\t1\t");
-    format_uint(out, binary::bits_of_f32(v));
+    format_uint(out, binary::bits_of_f32(v), 10, 0, ' ');
     send_line(out);
 }
 
@@ -817,11 +817,11 @@ fn handle_shaders_programs(
         );
         var out: u8[>..] = [];
         out.append(if ok { "OK\t1\t" } else { "OK\t0\t" });
-        format_int(out, rmin);
+        format_int(out, rmin, 10, 0, ' ');
         out.push('\t');
-        format_int(out, rmax);
+        format_int(out, rmax, 10, 0, ' ');
         out.push('\t');
-        format_int(out, prec);
+        format_int(out, prec, 10, 0, ' ');
         send_line(out);
         return true;
     }
@@ -907,9 +907,9 @@ fn handle_shaders_programs(
         let ok = webgl::get_active_attrib(ctx, p_u32(toks, 2), p_u32(toks, 3), sz, ty, name);
         var out: u8[>..] = [];
         out.append(if ok { "OK\t1\t" } else { "OK\t0\t" });
-        format_int(out, sz);
+        format_int(out, sz, 10, 0, ' ');
         out.push('\t');
-        format_uint(out, ty);
+        format_uint(out, ty, 10, 0, ' ');
         out.push('\t');
         if name.len > 0 { base64::encode(out, name[..]); }
         send_line(out);
@@ -922,9 +922,9 @@ fn handle_shaders_programs(
         let ok = webgl::get_active_uniform(ctx, p_u32(toks, 2), p_u32(toks, 3), sz, ty, name);
         var out: u8[>..] = [];
         out.append(if ok { "OK\t1\t" } else { "OK\t0\t" });
-        format_int(out, sz);
+        format_int(out, sz, 10, 0, ' ');
         out.push('\t');
-        format_uint(out, ty);
+        format_uint(out, ty, 10, 0, ' ');
         out.push('\t');
         if name.len > 0 { base64::encode(out, name[..]); }
         send_line(out);
@@ -2106,9 +2106,9 @@ fn handle_queries_sync_tfb_ext(
         );
         var out: u8[>..] = [];
         out.append(if ok { "OK\t1\t" } else { "OK\t0\t" });
-        format_int(out, sz);
+        format_int(out, sz, 10, 0, ' ');
         out.push('\t');
-        format_uint(out, ty);
+        format_uint(out, ty, 10, 0, ' ');
         out.push('\t');
         if name.len > 0 { base64::encode(out, name[..]); }
         send_line(out);

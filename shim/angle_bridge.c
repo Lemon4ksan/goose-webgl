@@ -269,7 +269,7 @@ static int get_exe_dir(char *dst, size_t cap) {
     return 1;
 #else
     ssize_t n = readlink("/proc/self/exe", dst, cap - 1);
-    if (n <= 0 || (size_t)n >= (ssize_t)(cap - 1)) {
+    if (n <= 0 || (size_t)n >= cap - 1) {
         return 0;
     }
     while (n > 0 && dst[n - 1] != '/') {
