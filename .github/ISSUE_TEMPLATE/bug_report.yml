@@ -1,0 +1,47 @@
+name: "Bug Report"
+description: "File a bug report, WebGL specification discrepancy, or regression in goose-webgl"
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting an issue in goose-webgl.
+        Please provide sufficient detail for deterministic reproduction.
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: A concise description of what the bug is.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to Reproduce
+      description: Minimal Goose code, WebGL call sequence, or Khronos CTS test path that reproduces the issue.
+      render: goose
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected Behavior
+      description: What did you expect to happen according to the Khronos WebGL 1.0/2.0 specification or documentation?
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual Behavior / Logs
+      description: Paste compiler errors, GL error codes, shader info logs, or test output here.
+      render: shell
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: "OS, Goose compiler version (`goose version`), active backend (`AngleGles3`, `AngleGles2`, `SoftwareNull`), and ANGLE platform/GPU (`just report`)."
+    validations:
+      required: true

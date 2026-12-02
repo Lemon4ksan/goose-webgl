@@ -30,6 +30,24 @@ fmt:
 # Verify Goose formatting without modifying files
 fmt-check:
     goose format --check .
+    goose format --check examples/triangle.goose tools/cts/webgl_report.goose tools/cts/webgl_cts_host.goose
+
+# Verify Apache-2.0 SPDX license headers
+license-check:
+    python tools/licensing.py --check
+
+# Build and run the standalone offscreen WebGL 2.0 triangle example
+[unix]
+example:
+    mkdir -p bin
+    goose build --cc gcc -O2 -o bin/triangle examples/triangle.goose
+    ./bin/triangle
+
+[windows]
+example:
+    New-Item -ItemType Directory -Force bin | Out-Null
+    goose build --cc gcc -O2 -o bin/triangle.exe examples/triangle.goose
+    .\bin\triangle.exe
 
 # Compile all C11 bridge shims with strict warning flags
 [unix]
