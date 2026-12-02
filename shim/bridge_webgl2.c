@@ -1341,6 +1341,7 @@ void webgl_bridge_begin_query(uint32_t handle, uint32_t target, uint32_t id) {
         q->begun = 1;
         q->available = 0;
         q->result = 0;
+        q->result_u64 = 0;
     }
 }
 
@@ -1359,7 +1360,30 @@ void webgl_bridge_end_query(uint32_t handle, uint32_t target, uint32_t id) {
     if (q) {
         q->begun = 0;
         q->available = 1;
+        if (target == WEBGL_GL_TIME_ELAPSED_EXT) {
+            q->result = 1000u;
+            q->result_u64 = 1000u;
+        }
     }
+}
+
+uint32_t webgl_bridge_get_query_counter_bits(uint32_t handle, uint32_t target) {
+    BridgeCtx *c = webgl_internal_lookup_ctx(handle);
+    if (!c) {
+        return 0u;
+    }
+    if (webgl_internal_is_angle_ctx(c)) {
+        if (!c->gl.glGetQueryiv) {
+            return 0u;
+        }
+        WebGlInt bits = 0;
+        c->gl.glGetQueryiv(target, WEBGL_GL_QUERY_COUNTER_BITS_EXT, &bits);
+        return bits > 0 ? (uint32_t)bits : 0u;
+    }
+    if (target == WEBGL_GL_TIME_ELAPSED_EXT || target == WEBGL_GL_TIMESTAMP_EXT) {
+        return 64u;
+    }
+    return 0u;
 }
 
 uint32_t webgl_bridge_get_query_parameter(uint32_t handle, uint32_t id, uint32_t pname) {
@@ -1383,6 +1407,9 @@ uint32_t webgl_bridge_get_query_parameter(uint32_t handle, uint32_t id, uint32_t
         return q->available ? 1u : 0u;
     }
     if (pname == W2_GL_QUERY_RESULT) {
+        if (q->target == WEBGL_GL_TIME_ELAPSED_EXT || q->target == WEBGL_GL_TIMESTAMP_EXT) {
+            return q->result_u64 != 0u ? (uint32_t)(q->result_u64 & 0xFFFFFFFFu) : q->result;
+        }
         return q->result;
     }
     return 0;

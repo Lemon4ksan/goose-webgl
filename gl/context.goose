@@ -11,17 +11,39 @@ import .state;
 // ---- C11 bridge extern declarations (shim/angle_bridge.c) ------------------
 
 extern fn native_probe_angle(lib_dir: const u8[:]) -> i32 = "webgl_bridge_probe_angle";
-extern fn native_create_context(
+extern fn native_create_context_ex(
     width:              u32,
     height:             u32,
     requested_backend:  i32,
     lib_dir:            const u8[:],
+    attr_flags:         u32,
+    platform:           i32,
+    max_vram_bytes:     u64,
     out_active_backend: i32&,
-) -> u32 = "webgl_bridge_create_context";
+) -> u32 = "webgl_bridge_create_context_ex";
 extern fn native_destroy_context(handle: u32) = "webgl_bridge_destroy_context";
 extern fn native_resize(handle: u32, width: u32, height: u32) -> i32 = "webgl_bridge_resize";
 extern fn native_make_current(handle: u32) -> i32 = "webgl_bridge_make_current";
 extern fn native_get_error(handle: u32) -> u32 = "webgl_bridge_get_error";
+extern fn native_end_frame(handle: u32) = "webgl_bridge_end_frame";
+extern fn native_set_unpack_flags(
+    handle:            u32,
+    flip_y:            i32,
+    premultiply_alpha: i32,
+) = "webgl_bridge_set_unpack_flags";
+extern fn native_ebo_max_index(
+    handle:            u32,
+    native_ebo_id:     u32,
+    count:             i32,
+    index_type:        u32,
+    offset:            u64,
+    primitive_restart: i32,
+    out_max_index:     u32&,
+) -> i32 = "webgl_bridge_ebo_max_index";
+extern fn native_program_sampler_units_mask(
+    handle:  u32,
+    prog_id: u32,
+) -> u32 = "webgl_bridge_program_sampler_units_mask";
 
 extern fn native_create_buffer(handle: u32) -> u32 = "webgl_bridge_create_buffer";
 extern fn native_delete_buffer(handle: u32, id: u32) = "webgl_bridge_delete_buffer";
@@ -351,6 +373,7 @@ fn reset_bindings_and_tables(ctx: WebGlContext&) {
     ctx.active_query_any_samples = 0;
     ctx.active_query_any_samples_conservative = 0;
     ctx.active_query_tf_primitives = 0;
+    ctx.active_query_time_elapsed = 0;
     ctx.default_vao_enabled_attribs = 0;
     for i in 16 {
         ctx.default_vao_attribs[i] = VertexAttribState { .. };
@@ -392,12 +415,15 @@ fn reset_bindings_and_tables(ctx: WebGlContext&) {
     if ctx.queries.len > 0 { ctx.queries.clear(); }
     if ctx.syncs.len > 0 { ctx.syncs.clear(); }
     if ctx.tfbs.len > 0 { ctx.tfbs.clear(); }
+    if ctx.saved_lib_dir.len > 0 { ctx.saved_lib_dir.clear(); }
 }
 
 fn reset_context_fields(ctx: WebGlContext&) {
     ctx.initialized = false;
     ctx.context_lost = false;
+    ctx.context_lost_error_pending = false;
     ctx.native_handle = 0;
+    ctx.requested_platform = WebGlAnglePlatform.Auto;
     ctx.active_backend = WebGlActiveBackend.None;
     ctx.attrs = WebGlContextAttributes { .. };
     ctx.width = 0;
@@ -405,6 +431,15 @@ fn reset_context_fields(ctx: WebGlContext&) {
     ctx.vram_bytes = 0;
     ctx.framebuffer_bytes = 0;
     ctx.last_error = GL_NO_ERROR;
+    ctx.ext_anisotropic = false;
+    ctx.ext_debug_renderer_info = false;
+    ctx.ext_lose_context = false;
+    ctx.ext_parallel_shader_compile = false;
+    ctx.ext_multi_draw = false;
+    ctx.ext_disjoint_timer_query = false;
+    ctx.ext_color_buffer_float = false;
+    ctx.ext_color_buffer_half_float = false;
+    ctx.ext_texture_float_linear = false;
     ctx.live_buffers = 0;
     ctx.live_textures = 0;
     ctx.live_shaders = 0;
@@ -428,14 +463,38 @@ fn webgl_probe_angle(lib_dir: const u8[:] = "") -> bool {
     return native_probe_angle(lib_dir) != 0;
 }
 
+fn pack_context_attr_flags(attrs: WebGlContextAttributes) -> u32 {
+    var flags: u32 = 0;
+    if attrs.alpha { flags |= 1; }
+    if attrs.depth { flags |= 2; }
+    if attrs.stencil { flags |= 4; }
+    if attrs.antialias { flags |= 8; }
+    if attrs.premultiplied_alpha { flags |= 16; }
+    if attrs.preserve_drawing_buffer { flags |= 32; }
+    return flags;
+}
+
+fn encode_angle_platform(p: WebGlAnglePlatform) -> i32 {
+    match p {
+        Auto => { return 0; },
+        D3D11 => { return 1; },
+        Vulkan => { return 2; },
+        Metal => { return 3; },
+        OpenGL => { return 4; },
+        SwiftShader => { return 5; },
+    }
+}
+
 // Initializes an offscreen WebGL 2.0 context with fail-closed limits.
 fn webgl_create_context(
-    ctx:     WebGlContext&,
-    width:   u32,
-    height:  u32,
-    backend: WebGlBackend = WebGlBackend.AutoAngle,
-    limits:  WebGlLimits  = WebGlLimits { .. },
-    lib_dir: const u8[:]  = "",
+    ctx:      WebGlContext&,
+    width:    u32,
+    height:   u32,
+    backend:  WebGlBackend           = WebGlBackend.AutoAngle,
+    limits:   WebGlLimits            = WebGlLimits { .. },
+    lib_dir:  const u8[:]            = "",
+    attrs:    WebGlContextAttributes = WebGlContextAttributes { .. },
+    platform: WebGlAnglePlatform     = WebGlAnglePlatform.Auto,
 ) -> WebGlError {
     guard !ctx.initialized else { return WebGlError.InvalidArg; }
     guard width > 0 && height > 0 else { return WebGlError.InvalidArg; }
@@ -451,13 +510,25 @@ fn webgl_create_context(
         AutoAngle => 0,
         SoftwareNull => 1,
     };
+    let attr_flags = pack_context_attr_flags(attrs);
+    let plat_code = encode_angle_platform(platform);
     var active_code: i32 = 0;
-    let nh = native_create_context(width, height, req_code, lib_dir, active_code);
+    let nh = native_create_context_ex(
+        width,
+        height,
+        req_code,
+        lib_dir,
+        attr_flags,
+        plat_code,
+        limits.max_vram_bytes,
+        active_code,
+    );
     guard nh != 0 else { return WebGlError.ContextInitFailed; }
 
     ctx.initialized = true;
     ctx.native_handle = nh;
     ctx.requested_backend = backend;
+    ctx.requested_platform = platform;
     ctx.active_backend = if active_code == 1 {
         WebGlActiveBackend.AngleGles3
     } else if active_code == 2 {
@@ -466,6 +537,10 @@ fn webgl_create_context(
         WebGlActiveBackend.SoftwareNull
     };
     ctx.limits = limits;
+    ctx.attrs = attrs;
+    if lib_dir.len > 0 {
+        ctx.saved_lib_dir.append(lib_dir);
+    }
     ctx.width = width;
     ctx.height = height;
     ctx.framebuffer_bytes = fb_bytes;
@@ -488,6 +563,7 @@ fn webgl_destroy_context(ctx: WebGlContext&) {
 // Resizes the offscreen drawing buffer while enforcing viewport and VRAM ceilings.
 fn webgl_resize(ctx: WebGlContext&, width: u32, height: u32) -> WebGlError {
     guard ctx.initialized else { return WebGlError.NotInitialized; }
+    guard !ctx.context_lost else { return WebGlError.ContextLost; }
     guard width > 0 && height > 0 else { return WebGlError.InvalidArg; }
     guard width <= ctx.limits.max_viewport_width && height <= ctx.limits.max_viewport_height else {
         return WebGlError.LimitExceeded;
@@ -519,13 +595,34 @@ fn webgl_resize(ctx: WebGlContext&, width: u32, height: u32) -> WebGlError {
 // Binds the underlying ANGLE/EGL context on the calling thread.
 fn webgl_make_current(ctx: WebGlContext&) -> WebGlError {
     guard ctx.initialized else { return WebGlError.NotInitialized; }
-    guard native_make_current(ctx.native_handle) != 0 else { return WebGlError.ContextLost; }
+    guard !ctx.context_lost else { return WebGlError.ContextLost; }
+    guard native_make_current(ctx.native_handle) != 0 else {
+        ctx.context_lost = true;
+        ctx.context_lost_error_pending = true;
+        return WebGlError.ContextLost;
+    }
     return WebGlError.Ok;
+}
+
+// Completes a frame; clears the default drawing buffer when preserve_drawing_buffer is false.
+fn webgl_end_frame(ctx: WebGlContext&) {
+    guard context_ready(ctx) else { return; }
+    if ctx.attrs.preserve_drawing_buffer {
+        return;
+    }
+    native_end_frame(ctx.native_handle);
 }
 
 // Returns and clears the sticky GL error code (WebGL 1.0 §5.14.1).
 fn get_error(ctx: WebGlContext&) -> u32 {
-    guard ctx.initialized && !ctx.context_lost else { return GL_CONTEXT_LOST_WEBGL; }
+    guard ctx.initialized else { return GL_CONTEXT_LOST_WEBGL; }
+    if ctx.context_lost {
+        if ctx.context_lost_error_pending {
+            ctx.context_lost_error_pending = false;
+            return GL_CONTEXT_LOST_WEBGL;
+        }
+        return GL_NO_ERROR;
+    }
     let err = ctx.last_error;
     ctx.last_error = GL_NO_ERROR;
     let native_err = native_get_error(ctx.native_handle);
@@ -538,7 +635,7 @@ fn get_error(ctx: WebGlContext&) -> u32 {
 // ---- Buffers ---------------------------------------------------------------
 
 fn create_buffer(ctx: WebGlContext&) -> u32 {
-    guard ctx.initialized else { return WEBGL_HANDLE_NONE; }
+    guard context_ready(ctx) else { return WEBGL_HANDLE_NONE; }
     guard ctx.live_buffers < ctx.limits.max_buffers &&
         ctx.live_buffers < WEBGL_MAX_SLOTS_PER_KIND else {
         record_gl_error(ctx, GL_OUT_OF_MEMORY);
@@ -621,7 +718,7 @@ fn unbind_buffer_everywhere(ctx: WebGlContext&, handle: u32) {
 }
 
 fn delete_buffer(ctx: WebGlContext&, handle: u32) {
-    guard ctx.initialized && handle != WEBGL_HANDLE_NONE else { return; }
+    guard context_ready(ctx) && handle != WEBGL_HANDLE_NONE else { return; }
     let idx, ok = lookup_buffer(ctx, handle);
     guard ok else {
         record_gl_error(ctx, GL_INVALID_OPERATION);
@@ -666,7 +763,7 @@ fn assign_buffer_binding(ctx: WebGlContext&, target: u32, handle: u32) {
 }
 
 fn bind_buffer(ctx: WebGlContext&, target: u32, handle: u32) {
-    guard ctx.initialized else { return; }
+    guard context_ready(ctx) else { return; }
     guard is_valid_buffer_target(target) else {
         record_gl_error(ctx, GL_INVALID_ENUM);
         return;
@@ -703,7 +800,7 @@ fn bind_buffer(ctx: WebGlContext&, target: u32, handle: u32) {
 }
 
 fn buffer_data(ctx: WebGlContext&, target: u32, data: const u8[:], usage: u32) {
-    guard ctx.initialized else { return; }
+    guard context_ready(ctx) else { return; }
     guard is_valid_buffer_target(target) && is_valid_buffer_usage(usage) else {
         record_gl_error(ctx, GL_INVALID_ENUM);
         return;
@@ -727,7 +824,7 @@ fn buffer_data(ctx: WebGlContext&, target: u32, data: const u8[:], usage: u32) {
 }
 
 fn buffer_data_alloc(ctx: WebGlContext&, target: u32, byte_len: u64, usage: u32) {
-    guard ctx.initialized else { return; }
+    guard context_ready(ctx) else { return; }
     guard is_valid_buffer_target(target) && is_valid_buffer_usage(usage) else {
         record_gl_error(ctx, GL_INVALID_ENUM);
         return;
@@ -751,7 +848,7 @@ fn buffer_data_alloc(ctx: WebGlContext&, target: u32, byte_len: u64, usage: u32)
 }
 
 fn buffer_sub_data(ctx: WebGlContext&, target: u32, dst_offset: u64, data: const u8[:]) {
-    guard ctx.initialized else { return; }
+    guard context_ready(ctx) else { return; }
     guard is_valid_buffer_target(target) else {
         record_gl_error(ctx, GL_INVALID_ENUM);
         return;
@@ -774,7 +871,7 @@ fn buffer_sub_data(ctx: WebGlContext&, target: u32, dst_offset: u64, data: const
 // ---- Shaders & Programs ----------------------------------------------------
 
 fn create_shader(ctx: WebGlContext&, shader_type: u32) -> u32 {
-    guard ctx.initialized else { return WEBGL_HANDLE_NONE; }
+    guard context_ready(ctx) else { return WEBGL_HANDLE_NONE; }
     guard shader_type == GL_VERTEX_SHADER || shader_type == GL_FRAGMENT_SHADER else {
         record_gl_error(ctx, GL_INVALID_ENUM);
         return WEBGL_HANDLE_NONE;
@@ -816,7 +913,7 @@ fn create_shader(ctx: WebGlContext&, shader_type: u32) -> u32 {
 }
 
 fn delete_shader(ctx: WebGlContext&, handle: u32) {
-    guard ctx.initialized && handle != WEBGL_HANDLE_NONE else { return; }
+    guard context_ready(ctx) && handle != WEBGL_HANDLE_NONE else { return; }
     let idx, ok = lookup_shader(ctx, handle);
     guard ok else {
         record_gl_error(ctx, GL_INVALID_OPERATION);
@@ -834,7 +931,7 @@ fn delete_shader(ctx: WebGlContext&, handle: u32) {
 }
 
 fn shader_source(ctx: WebGlContext&, handle: u32, src: const u8[:]) {
-    guard ctx.initialized else { return; }
+    guard context_ready(ctx) else { return; }
     let idx, ok = lookup_shader(ctx, handle);
     guard ok else {
         record_gl_error(ctx, GL_INVALID_OPERATION);
@@ -852,7 +949,7 @@ fn shader_source(ctx: WebGlContext&, handle: u32, src: const u8[:]) {
 }
 
 fn compile_shader(ctx: WebGlContext&, handle: u32) -> bool {
-    guard ctx.initialized else { return false; }
+    guard context_ready(ctx) else { return false; }
     let idx, ok = lookup_shader(ctx, handle);
     guard ok else {
         record_gl_error(ctx, GL_INVALID_OPERATION);
@@ -867,7 +964,7 @@ fn compile_shader(ctx: WebGlContext&, handle: u32) -> bool {
 
 fn get_shader_info_log(ctx: WebGlContext&, handle: u32, out: u8[>..]&) -> bool {
     if out.len > 0 { out.clear(); }
-    guard ctx.initialized else { return false; }
+    guard context_ready(ctx) else { return false; }
     let idx, ok = lookup_shader(ctx, handle);
     guard ok else {
         record_gl_error(ctx, GL_INVALID_OPERATION);
@@ -882,7 +979,7 @@ fn get_shader_info_log(ctx: WebGlContext&, handle: u32, out: u8[>..]&) -> bool {
 }
 
 fn create_program(ctx: WebGlContext&) -> u32 {
-    guard ctx.initialized else { return WEBGL_HANDLE_NONE; }
+    guard context_ready(ctx) else { return WEBGL_HANDLE_NONE; }
     guard ctx.live_programs < ctx.limits.max_programs &&
         ctx.live_programs < WEBGL_MAX_SLOTS_PER_KIND else {
         record_gl_error(ctx, GL_OUT_OF_MEMORY);
@@ -917,7 +1014,7 @@ fn create_program(ctx: WebGlContext&) -> u32 {
 }
 
 fn delete_program(ctx: WebGlContext&, handle: u32) {
-    guard ctx.initialized && handle != WEBGL_HANDLE_NONE else { return; }
+    guard context_ready(ctx) && handle != WEBGL_HANDLE_NONE else { return; }
     let idx, ok = lookup_program(ctx, handle);
     guard ok else {
         record_gl_error(ctx, GL_INVALID_OPERATION);
@@ -942,7 +1039,7 @@ fn delete_program(ctx: WebGlContext&, handle: u32) {
 }
 
 fn attach_shader(ctx: WebGlContext&, prog: u32, shader: u32) {
-    guard ctx.initialized else { return; }
+    guard context_ready(ctx) else { return; }
     let pidx, pok = lookup_program(ctx, prog);
     let sidx, sok = lookup_shader(ctx, shader);
     guard pok && sok else {
@@ -969,7 +1066,7 @@ fn attach_shader(ctx: WebGlContext&, prog: u32, shader: u32) {
 }
 
 fn link_program(ctx: WebGlContext&, prog: u32) -> bool {
-    guard ctx.initialized else { return false; }
+    guard context_ready(ctx) else { return false; }
     let pidx, ok = lookup_program(ctx, prog);
     guard ok else {
         record_gl_error(ctx, GL_INVALID_OPERATION);
@@ -984,7 +1081,7 @@ fn link_program(ctx: WebGlContext&, prog: u32) -> bool {
 
 fn get_program_info_log(ctx: WebGlContext&, prog: u32, out: u8[>..]&) -> bool {
     if out.len > 0 { out.clear(); }
-    guard ctx.initialized else { return false; }
+    guard context_ready(ctx) else { return false; }
     let pidx, ok = lookup_program(ctx, prog);
     guard ok else {
         record_gl_error(ctx, GL_INVALID_OPERATION);
@@ -999,7 +1096,7 @@ fn get_program_info_log(ctx: WebGlContext&, prog: u32, out: u8[>..]&) -> bool {
 }
 
 fn use_program(ctx: WebGlContext&, prog: u32) {
-    guard ctx.initialized else { return; }
+    guard context_ready(ctx) else { return; }
     if prog == WEBGL_HANDLE_NONE {
         ctx.bound_program = 0;
         native_use_program(ctx.native_handle, 0);
@@ -1015,7 +1112,7 @@ fn use_program(ctx: WebGlContext&, prog: u32) {
 }
 
 fn get_attrib_location(ctx: WebGlContext&, prog: u32, name: const u8[:]) -> i32 {
-    guard ctx.initialized else { return -1; }
+    guard context_ready(ctx) else { return -1; }
     let pidx, ok = lookup_program(ctx, prog);
     guard ok && ctx.programs[pidx].link_ok else {
         record_gl_error(ctx, GL_INVALID_OPERATION);
@@ -1026,7 +1123,7 @@ fn get_attrib_location(ctx: WebGlContext&, prog: u32, name: const u8[:]) -> i32 
 }
 
 fn get_uniform_location(ctx: WebGlContext&, prog: u32, name: const u8[:]) -> i32 {
-    guard ctx.initialized else { return -1; }
+    guard context_ready(ctx) else { return -1; }
     let pidx, ok = lookup_program(ctx, prog);
     guard ok && ctx.programs[pidx].link_ok else {
         record_gl_error(ctx, GL_INVALID_OPERATION);
@@ -1037,7 +1134,7 @@ fn get_uniform_location(ctx: WebGlContext&, prog: u32, name: const u8[:]) -> i32
 }
 
 fn uniform1i(ctx: WebGlContext&, loc: i32, v0: i32) {
-    guard ctx.initialized else { return; }
+    guard context_ready(ctx) else { return; }
     guard ctx.bound_program != WEBGL_HANDLE_NONE else {
         record_gl_error(ctx, GL_INVALID_OPERATION);
         return;
@@ -1051,7 +1148,7 @@ fn uniform1i(ctx: WebGlContext&, loc: i32, v0: i32) {
 }
 
 fn uniform1f(ctx: WebGlContext&, loc: i32, v0: f32) {
-    guard ctx.initialized else { return; }
+    guard context_ready(ctx) else { return; }
     guard ctx.bound_program != WEBGL_HANDLE_NONE else {
         record_gl_error(ctx, GL_INVALID_OPERATION);
         return;
@@ -1065,7 +1162,7 @@ fn uniform1f(ctx: WebGlContext&, loc: i32, v0: f32) {
 }
 
 fn uniform2f(ctx: WebGlContext&, loc: i32, v0: f32, v1: f32) {
-    guard ctx.initialized else { return; }
+    guard context_ready(ctx) else { return; }
     guard ctx.bound_program != WEBGL_HANDLE_NONE else {
         record_gl_error(ctx, GL_INVALID_OPERATION);
         return;
@@ -1079,7 +1176,7 @@ fn uniform2f(ctx: WebGlContext&, loc: i32, v0: f32, v1: f32) {
 }
 
 fn uniform3f(ctx: WebGlContext&, loc: i32, v0: f32, v1: f32, v2: f32) {
-    guard ctx.initialized else { return; }
+    guard context_ready(ctx) else { return; }
     guard ctx.bound_program != WEBGL_HANDLE_NONE else {
         record_gl_error(ctx, GL_INVALID_OPERATION);
         return;
@@ -1093,7 +1190,7 @@ fn uniform3f(ctx: WebGlContext&, loc: i32, v0: f32, v1: f32, v2: f32) {
 }
 
 fn uniform4f(ctx: WebGlContext&, loc: i32, v0: f32, v1: f32, v2: f32, v3: f32) {
-    guard ctx.initialized else { return; }
+    guard context_ready(ctx) else { return; }
     guard ctx.bound_program != WEBGL_HANDLE_NONE else {
         record_gl_error(ctx, GL_INVALID_OPERATION);
         return;
@@ -1107,7 +1204,7 @@ fn uniform4f(ctx: WebGlContext&, loc: i32, v0: f32, v1: f32, v2: f32, v3: f32) {
 }
 
 fn uniform_matrix4fv(ctx: WebGlContext&, loc: i32, transpose: bool, value: const f32[:]) {
-    guard ctx.initialized else { return; }
+    guard context_ready(ctx) else { return; }
     guard ctx.bound_program != WEBGL_HANDLE_NONE else {
         record_gl_error(ctx, GL_INVALID_OPERATION);
         return;
@@ -1147,6 +1244,7 @@ fn reset_texture_slot(slot: TextureSlot&, nid: u32) {
     slot.max_lod = 1000.0;
     slot.compare_mode = GL_NONE;
     slot.compare_func = GL_LEQUAL;
+    slot.max_anisotropy = 1.0;
     slot.immutable = false;
     slot.levels = 0;
     slot.has_mipmaps = false;
@@ -1155,7 +1253,7 @@ fn reset_texture_slot(slot: TextureSlot&, nid: u32) {
 }
 
 fn create_texture(ctx: WebGlContext&) -> u32 {
-    guard ctx.initialized else { return WEBGL_HANDLE_NONE; }
+    guard context_ready(ctx) else { return WEBGL_HANDLE_NONE; }
     guard ctx.live_textures < ctx.limits.max_textures &&
         ctx.live_textures < WEBGL_MAX_SLOTS_PER_KIND else {
         record_gl_error(ctx, GL_OUT_OF_MEMORY);
@@ -1206,7 +1304,7 @@ fn detach_fbo_object(ctx: WebGlContext&, handle: u32, is_rbo: bool) {
 }
 
 fn delete_texture(ctx: WebGlContext&, handle: u32) {
-    guard ctx.initialized && handle != WEBGL_HANDLE_NONE else { return; }
+    guard context_ready(ctx) && handle != WEBGL_HANDLE_NONE else { return; }
     let idx, ok = lookup_texture(ctx, handle);
     guard ok else {
         record_gl_error(ctx, GL_INVALID_OPERATION);
@@ -1230,7 +1328,7 @@ fn delete_texture(ctx: WebGlContext&, handle: u32) {
 }
 
 fn active_texture(ctx: WebGlContext&, unit: u32) {
-    guard ctx.initialized else { return; }
+    guard context_ready(ctx) else { return; }
     guard unit >= GL_TEXTURE0 && unit < GL_TEXTURE0 + WEBGL_MAX_TEX_UNITS else {
         record_gl_error(ctx, GL_INVALID_ENUM);
         return;
@@ -1240,7 +1338,7 @@ fn active_texture(ctx: WebGlContext&, unit: u32) {
 }
 
 fn bind_texture(ctx: WebGlContext&, target: u32, handle: u32) {
-    guard ctx.initialized else { return; }
+    guard context_ready(ctx) else { return; }
     guard is_valid_texture_target(target) else {
         record_gl_error(ctx, GL_INVALID_ENUM);
         return;
@@ -1281,6 +1379,34 @@ fn tex_image_2d_face_index(target: u32) -> i64 {
     return 0;
 }
 
+fn calc_unpack_2d_req_bytes(ctx: WebGlContext&, width: u64, height: u64, bpp: u64) -> u64, bool {
+    if width == 0 || height == 0 {
+        return 0, true;
+    }
+    let align:      u64 = if ctx.unpack_alignment > 0 { ctx.unpack_alignment as u64 } else { 4 };
+    let row_pixels: u64 = if ctx.unpack_row_length > 0 { ctx.unpack_row_length as u64 } else { width };
+    let skip_px:    u64 = if ctx.unpack_skip_pixels > 0 { ctx.unpack_skip_pixels as u64 } else { 0 };
+    let skip_rows:  u64 = if ctx.unpack_skip_rows > 0 { ctx.unpack_skip_rows as u64 } else { 0 };
+    let max_u64:    u64 = 0xFFFFFFFFFFFFFFFF;
+    guard width <= max_u64 / bpp && row_pixels <= max_u64 / bpp else { return 0, false; }
+    let row_raw = width * bpp;
+    let row_unaligned = row_pixels * bpp;
+    guard row_unaligned <= max_u64 - align else { return 0, false; }
+    let row_stride = ((row_unaligned + align - 1) / align) * align;
+    guard row_stride > 0 && skip_px <= max_u64 / bpp && skip_rows <= max_u64 / row_stride else {
+        return 0, false;
+    }
+    let skip_px_bytes = skip_px * bpp;
+    let skip_rows_bytes = skip_rows * row_stride;
+    guard skip_px_bytes <= max_u64 - skip_rows_bytes else { return 0, false; }
+    let base_off = skip_rows_bytes + skip_px_bytes;
+    let rem_rows = height - 1;
+    guard rem_rows == 0 || rem_rows <= (max_u64 - base_off) / row_stride else { return 0, false; }
+    let last_row_off = base_off + rem_rows * row_stride;
+    guard row_raw <= max_u64 - last_row_off else { return 0, false; }
+    return last_row_off + row_raw, true;
+}
+
 fn tex_image_2d(
     ctx:             WebGlContext&,
     target:          u32,
@@ -1293,7 +1419,7 @@ fn tex_image_2d(
     pixel_type:      u32,
     pixels:          const u8[:],
 ) {
-    guard ctx.initialized else { return; }
+    guard context_ready(ctx) else { return; }
     guard is_valid_tex_image_2d_target(target) else {
         record_gl_error(ctx, GL_INVALID_ENUM);
         return;
@@ -1326,8 +1452,9 @@ fn tex_image_2d(
     }
 
     let req_bytes = (width as u64) * (height as u64) * bpp;
-    if pixels.len > 0 {
-        guard (pixels.len as u64) >= req_bytes else {
+    if pixels.len > 0 && ctx.bound_pixel_unpack_buffer == WEBGL_HANDLE_NONE {
+        let unpack_req, unpack_ok = calc_unpack_2d_req_bytes(ctx, width as u64, height as u64, bpp);
+        guard unpack_ok && (pixels.len as u64) >= unpack_req else {
             record_gl_error(ctx, GL_INVALID_OPERATION);
             return;
         }
@@ -1349,6 +1476,11 @@ fn tex_image_2d(
         slot.internal_format = internal_format;
         slot.bpp = bpp;
     }
+    native_set_unpack_flags(
+        ctx.native_handle,
+        if ctx.unpack_flip_y { 1 } else { 0 },
+        if ctx.unpack_premultiply_alpha { 1 } else { 0 },
+    );
     native_tex_image_2d(
         ctx.native_handle,
         target,
@@ -1375,7 +1507,7 @@ fn tex_sub_image_2d(
     pixel_type: u32,
     pixels:     const u8[:],
 ) {
-    guard ctx.initialized else { return; }
+    guard context_ready(ctx) else { return; }
     guard is_valid_tex_image_2d_target(target) else {
         record_gl_error(ctx, GL_INVALID_ENUM);
         return;
@@ -1404,11 +1536,18 @@ fn tex_sub_image_2d(
             return;
         }
     }
-    let req_bytes = (width as u64) * (height as u64) * bpp;
-    guard (pixels.len as u64) >= req_bytes else {
-        record_gl_error(ctx, GL_INVALID_OPERATION);
-        return;
+    if ctx.bound_pixel_unpack_buffer == WEBGL_HANDLE_NONE {
+        let unpack_req, unpack_ok = calc_unpack_2d_req_bytes(ctx, width as u64, height as u64, bpp);
+        guard unpack_ok && (pixels.len as u64) >= unpack_req else {
+            record_gl_error(ctx, GL_INVALID_OPERATION);
+            return;
+        }
     }
+    native_set_unpack_flags(
+        ctx.native_handle,
+        if ctx.unpack_flip_y { 1 } else { 0 },
+        if ctx.unpack_premultiply_alpha { 1 } else { 0 },
+    );
     native_tex_sub_image_2d(
         ctx.native_handle,
         target,
@@ -1424,7 +1563,7 @@ fn tex_sub_image_2d(
 }
 
 fn tex_parameteri(ctx: WebGlContext&, target: u32, pname: u32, param: i32) {
-    guard ctx.initialized else { return; }
+    guard context_ready(ctx) else { return; }
     guard is_valid_texture_target(target) else {
         record_gl_error(ctx, GL_INVALID_ENUM);
         return;
@@ -1506,7 +1645,7 @@ fn write_texture_mip_bytes(slot: TextureSlot&, faces: i64, lvl_bytes: const i64[
 }
 
 fn generate_mipmap(ctx: WebGlContext&, target: u32) {
-    guard ctx.initialized else { return; }
+    guard context_ready(ctx) else { return; }
     guard is_valid_texture_target(target) else {
         record_gl_error(ctx, GL_INVALID_ENUM);
         return;
@@ -1537,7 +1676,7 @@ fn generate_mipmap(ctx: WebGlContext&, target: u32) {
 }
 
 fn create_sampler(ctx: WebGlContext&) -> u32 {
-    guard ctx.initialized else { return WEBGL_HANDLE_NONE; }
+    guard context_ready(ctx) else { return WEBGL_HANDLE_NONE; }
     guard ctx.live_samplers < ctx.limits.max_samplers &&
         ctx.live_samplers < WEBGL_MAX_SLOTS_PER_KIND else {
         record_gl_error(ctx, GL_OUT_OF_MEMORY);
@@ -1561,6 +1700,7 @@ fn create_sampler(ctx: WebGlContext&) -> u32 {
             slot.max_lod = 1000.0;
             slot.compare_mode = GL_NONE;
             slot.compare_func = GL_LEQUAL;
+            slot.max_anisotropy = 1.0;
             ctx.live_samplers += 1;
             return encode_handle(i, slot.generation);
         }
@@ -1572,7 +1712,7 @@ fn create_sampler(ctx: WebGlContext&) -> u32 {
 }
 
 fn delete_sampler(ctx: WebGlContext&, handle: u32) {
-    guard ctx.initialized && handle != WEBGL_HANDLE_NONE else { return; }
+    guard context_ready(ctx) && handle != WEBGL_HANDLE_NONE else { return; }
     let idx, ok = lookup_sampler(ctx, handle);
     guard ok else {
         record_gl_error(ctx, GL_INVALID_OPERATION);
@@ -1590,7 +1730,7 @@ fn delete_sampler(ctx: WebGlContext&, handle: u32) {
 }
 
 fn bind_sampler(ctx: WebGlContext&, unit: u32, handle: u32) {
-    guard ctx.initialized else { return; }
+    guard context_ready(ctx) else { return; }
     guard unit < WEBGL_MAX_TEX_UNITS else {
         record_gl_error(ctx, GL_INVALID_VALUE);
         return;
@@ -1611,7 +1751,7 @@ fn bind_sampler(ctx: WebGlContext&, unit: u32, handle: u32) {
 // ---- VAOs & Vertex Attributes ----------------------------------------------
 
 fn create_vertex_array(ctx: WebGlContext&) -> u32 {
-    guard ctx.initialized else { return WEBGL_HANDLE_NONE; }
+    guard context_ready(ctx) else { return WEBGL_HANDLE_NONE; }
     guard ctx.live_vaos < ctx.limits.max_vaos &&
         ctx.live_vaos < WEBGL_MAX_SLOTS_PER_KIND else {
         record_gl_error(ctx, GL_OUT_OF_MEMORY);
@@ -1641,7 +1781,7 @@ fn create_vertex_array(ctx: WebGlContext&) -> u32 {
 }
 
 fn delete_vertex_array(ctx: WebGlContext&, handle: u32) {
-    guard ctx.initialized && handle != WEBGL_HANDLE_NONE else { return; }
+    guard context_ready(ctx) && handle != WEBGL_HANDLE_NONE else { return; }
     let idx, ok = lookup_vao(ctx, handle);
     guard ok else {
         record_gl_error(ctx, GL_INVALID_OPERATION);
@@ -1662,7 +1802,7 @@ fn delete_vertex_array(ctx: WebGlContext&, handle: u32) {
 }
 
 fn bind_vertex_array(ctx: WebGlContext&, handle: u32) {
-    guard ctx.initialized else { return; }
+    guard context_ready(ctx) else { return; }
     var nid: u32 = 0;
     if handle != WEBGL_HANDLE_NONE {
         let idx, ok = lookup_vao(ctx, handle);
@@ -1677,7 +1817,7 @@ fn bind_vertex_array(ctx: WebGlContext&, handle: u32) {
 }
 
 fn enable_vertex_attrib_array(ctx: WebGlContext&, index: u32) {
-    guard ctx.initialized else { return; }
+    guard context_ready(ctx) else { return; }
     guard index < WEBGL_MAX_VERTEX_ATTRIBS else {
         record_gl_error(ctx, GL_INVALID_VALUE);
         return;
@@ -1698,7 +1838,7 @@ fn enable_vertex_attrib_array(ctx: WebGlContext&, index: u32) {
 }
 
 fn disable_vertex_attrib_array(ctx: WebGlContext&, index: u32) {
-    guard ctx.initialized else { return; }
+    guard context_ready(ctx) else { return; }
     guard index < WEBGL_MAX_VERTEX_ATTRIBS else {
         record_gl_error(ctx, GL_INVALID_VALUE);
         return;
@@ -1727,7 +1867,7 @@ fn vertex_attrib_pointer(
     stride:     i32,
     offset:     u64,
 ) {
-    guard ctx.initialized else { return; }
+    guard context_ready(ctx) else { return; }
     guard index < WEBGL_MAX_VERTEX_ATTRIBS else {
         record_gl_error(ctx, GL_INVALID_VALUE);
         return;
@@ -1800,7 +1940,7 @@ fn reset_fbo_slot(slot: FboSlot&, nid: u32) {
 }
 
 fn create_framebuffer(ctx: WebGlContext&) -> u32 {
-    guard ctx.initialized else { return WEBGL_HANDLE_NONE; }
+    guard context_ready(ctx) else { return WEBGL_HANDLE_NONE; }
     guard ctx.live_fbos < ctx.limits.max_fbos &&
         ctx.live_fbos < WEBGL_MAX_SLOTS_PER_KIND else {
         record_gl_error(ctx, GL_OUT_OF_MEMORY);
@@ -1826,7 +1966,7 @@ fn create_framebuffer(ctx: WebGlContext&) -> u32 {
 }
 
 fn delete_framebuffer(ctx: WebGlContext&, handle: u32) {
-    guard ctx.initialized && handle != WEBGL_HANDLE_NONE else { return; }
+    guard context_ready(ctx) && handle != WEBGL_HANDLE_NONE else { return; }
     let idx, ok = lookup_fbo(ctx, handle);
     guard ok else {
         record_gl_error(ctx, GL_INVALID_OPERATION);
@@ -1857,7 +1997,7 @@ fn delete_framebuffer(ctx: WebGlContext&, handle: u32) {
 }
 
 fn bind_framebuffer(ctx: WebGlContext&, target: u32, handle: u32) {
-    guard ctx.initialized else { return; }
+    guard context_ready(ctx) else { return; }
     guard is_valid_fbo_target(target) else {
         record_gl_error(ctx, GL_INVALID_ENUM);
         return;
@@ -1910,7 +2050,7 @@ fn framebuffer_texture_2d(
     texture:    u32,
     level:      i32,
 ) {
-    guard ctx.initialized else { return; }
+    guard context_ready(ctx) else { return; }
     guard is_valid_fbo_target(target) && is_valid_fbo_attachment(attachment) &&
         is_valid_tex_image_2d_target(tex_target) else {
         record_gl_error(ctx, GL_INVALID_ENUM);
@@ -1946,7 +2086,7 @@ fn framebuffer_renderbuffer(
     rbo_target: u32,
     rbo:        u32,
 ) {
-    guard ctx.initialized else { return; }
+    guard context_ready(ctx) else { return; }
     guard is_valid_fbo_target(target) && is_valid_fbo_attachment(attachment) &&
         rbo_target == GL_RENDERBUFFER else {
         record_gl_error(ctx, GL_INVALID_ENUM);
@@ -1972,7 +2112,7 @@ fn framebuffer_renderbuffer(
 }
 
 fn check_framebuffer_status(ctx: WebGlContext&, target: u32) -> u32 {
-    guard ctx.initialized else { return 0; }
+    guard context_ready(ctx) else { return 0; }
     guard is_valid_fbo_target(target) else {
         record_gl_error(ctx, GL_INVALID_ENUM);
         return 0;
@@ -1987,7 +2127,7 @@ fn check_framebuffer_status(ctx: WebGlContext&, target: u32) -> u32 {
 }
 
 fn create_renderbuffer(ctx: WebGlContext&) -> u32 {
-    guard ctx.initialized else { return WEBGL_HANDLE_NONE; }
+    guard context_ready(ctx) else { return WEBGL_HANDLE_NONE; }
     guard ctx.live_rbos < ctx.limits.max_rbos &&
         ctx.live_rbos < WEBGL_MAX_SLOTS_PER_KIND else {
         record_gl_error(ctx, GL_OUT_OF_MEMORY);
@@ -2019,7 +2159,7 @@ fn create_renderbuffer(ctx: WebGlContext&) -> u32 {
 }
 
 fn delete_renderbuffer(ctx: WebGlContext&, handle: u32) {
-    guard ctx.initialized && handle != WEBGL_HANDLE_NONE else { return; }
+    guard context_ready(ctx) && handle != WEBGL_HANDLE_NONE else { return; }
     let idx, ok = lookup_rbo(ctx, handle);
     guard ok else {
         record_gl_error(ctx, GL_INVALID_OPERATION);
@@ -2041,7 +2181,7 @@ fn delete_renderbuffer(ctx: WebGlContext&, handle: u32) {
 }
 
 fn bind_renderbuffer(ctx: WebGlContext&, target: u32, handle: u32) {
-    guard ctx.initialized else { return; }
+    guard context_ready(ctx) else { return; }
     guard target == GL_RENDERBUFFER else {
         record_gl_error(ctx, GL_INVALID_ENUM);
         return;
@@ -2066,7 +2206,7 @@ fn renderbuffer_storage(
     width:           i32,
     height:          i32,
 ) {
-    guard ctx.initialized else { return; }
+    guard context_ready(ctx) else { return; }
     guard target == GL_RENDERBUFFER else {
         record_gl_error(ctx, GL_INVALID_ENUM);
         return;
@@ -2104,7 +2244,7 @@ fn renderbuffer_storage(
 // ---- Viewport, Scissor, Clear, Pipeline State & Draw -----------------------
 
 fn viewport(ctx: WebGlContext&, x: i32, y: i32, width: i32, height: i32) {
-    guard ctx.initialized else { return; }
+    guard context_ready(ctx) else { return; }
     guard width >= 0 && height >= 0 else {
         record_gl_error(ctx, GL_INVALID_VALUE);
         return;
@@ -2117,7 +2257,7 @@ fn viewport(ctx: WebGlContext&, x: i32, y: i32, width: i32, height: i32) {
 }
 
 fn scissor(ctx: WebGlContext&, x: i32, y: i32, width: i32, height: i32) {
-    guard ctx.initialized else { return; }
+    guard context_ready(ctx) else { return; }
     guard width >= 0 && height >= 0 else {
         record_gl_error(ctx, GL_INVALID_VALUE);
         return;
@@ -2130,7 +2270,7 @@ fn scissor(ctx: WebGlContext&, x: i32, y: i32, width: i32, height: i32) {
 }
 
 fn clear_color(ctx: WebGlContext&, r: f32, g: f32, b: f32, a: f32) {
-    guard ctx.initialized else { return; }
+    guard context_ready(ctx) else { return; }
     ctx.clear_r = r;
     ctx.clear_g = g;
     ctx.clear_b = b;
@@ -2139,19 +2279,19 @@ fn clear_color(ctx: WebGlContext&, r: f32, g: f32, b: f32, a: f32) {
 }
 
 fn clear_depth(ctx: WebGlContext&, depth: f32) {
-    guard ctx.initialized else { return; }
+    guard context_ready(ctx) else { return; }
     ctx.clear_depth = depth;
     native_clear_depth(ctx.native_handle, depth);
 }
 
 fn clear_stencil(ctx: WebGlContext&, s: i32) {
-    guard ctx.initialized else { return; }
+    guard context_ready(ctx) else { return; }
     ctx.clear_stencil = s;
     native_clear_stencil(ctx.native_handle, s);
 }
 
 fn clear(ctx: WebGlContext&, mask: u32) {
-    guard ctx.initialized else { return; }
+    guard context_ready(ctx) else { return; }
     let allowed = GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT;
     guard (mask & ~allowed) == 0 else {
         record_gl_error(ctx, GL_INVALID_VALUE);
@@ -2179,7 +2319,7 @@ fn set_cap_state(ctx: WebGlContext&, cap: u32, on: bool) -> bool {
 }
 
 fn enable(ctx: WebGlContext&, cap: u32) {
-    guard ctx.initialized else { return; }
+    guard context_ready(ctx) else { return; }
     guard set_cap_state(ctx, cap, true) else {
         record_gl_error(ctx, GL_INVALID_ENUM);
         return;
@@ -2188,7 +2328,7 @@ fn enable(ctx: WebGlContext&, cap: u32) {
 }
 
 fn disable(ctx: WebGlContext&, cap: u32) {
-    guard ctx.initialized else { return; }
+    guard context_ready(ctx) else { return; }
     guard set_cap_state(ctx, cap, false) else {
         record_gl_error(ctx, GL_INVALID_ENUM);
         return;
@@ -2197,7 +2337,7 @@ fn disable(ctx: WebGlContext&, cap: u32) {
 }
 
 fn blend_func(ctx: WebGlContext&, sfactor: u32, dfactor: u32) {
-    guard ctx.initialized else { return; }
+    guard context_ready(ctx) else { return; }
     guard is_valid_blend_factor(sfactor) && is_valid_blend_factor(dfactor) else {
         record_gl_error(ctx, GL_INVALID_ENUM);
         return;
@@ -2210,7 +2350,7 @@ fn blend_func(ctx: WebGlContext&, sfactor: u32, dfactor: u32) {
 }
 
 fn depth_func(ctx: WebGlContext&, func: u32) {
-    guard ctx.initialized else { return; }
+    guard context_ready(ctx) else { return; }
     guard is_valid_depth_func(func) else {
         record_gl_error(ctx, GL_INVALID_ENUM);
         return;
@@ -2220,7 +2360,7 @@ fn depth_func(ctx: WebGlContext&, func: u32) {
 }
 
 fn cull_face(ctx: WebGlContext&, mode: u32) {
-    guard ctx.initialized else { return; }
+    guard context_ready(ctx) else { return; }
     guard mode == GL_FRONT || mode == GL_BACK || mode == GL_FRONT_AND_BACK else {
         record_gl_error(ctx, GL_INVALID_ENUM);
         return;
@@ -2230,7 +2370,7 @@ fn cull_face(ctx: WebGlContext&, mode: u32) {
 }
 
 fn front_face(ctx: WebGlContext&, mode: u32) {
-    guard ctx.initialized else { return; }
+    guard context_ready(ctx) else { return; }
     guard mode == GL_CW || mode == GL_CCW else {
         record_gl_error(ctx, GL_INVALID_ENUM);
         return;
@@ -2342,8 +2482,165 @@ fn validate_draw_elements_bounds(
     return true;
 }
 
+fn texture_bound_in_unit_mask(ctx: WebGlContext&, tex_handle: u32, unit_mask: u32) -> bool {
+    guard tex_handle != WEBGL_HANDLE_NONE && unit_mask != 0 else { return false; }
+    for i in 32 {
+        let bit: u32 = 1 << (i as! u32);
+        if (unit_mask & bit) == 0 { continue; }
+        if ctx.bound_tex_2d[i] == tex_handle || ctx.bound_tex_cube[i] == tex_handle ||
+            ctx.bound_tex_3d[i] == tex_handle || ctx.bound_tex_2d_array[i] == tex_handle {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn validate_draw_feedback_loop(ctx: WebGlContext&) -> bool {
+    if ctx.bound_draw_fbo == WEBGL_HANDLE_NONE {
+        return true;
+    }
+    let fidx, fok = lookup_fbo(ctx, ctx.bound_draw_fbo);
+    guard fok else { return true; }
+    let pidx, pok = lookup_program(ctx, ctx.bound_program);
+    guard pok else { return true; }
+    let unit_mask = native_program_sampler_units_mask(ctx.native_handle, ctx.programs[pidx].native_id);
+    if unit_mask == 0 {
+        return true;
+    }
+    let fbo .= ctx.fbos[fidx];
+    for i in 16 {
+        let att = fbo.color_attachments[i];
+        if !fbo.color_is_rbo[i] && texture_bound_in_unit_mask(ctx, att, unit_mask) {
+            record_gl_error(ctx, GL_INVALID_OPERATION);
+            return false;
+        }
+    }
+    if !fbo.depth_is_rbo && texture_bound_in_unit_mask(ctx, fbo.depth_rbo, unit_mask) {
+        record_gl_error(ctx, GL_INVALID_OPERATION);
+        return false;
+    }
+    if !fbo.stencil_is_rbo && texture_bound_in_unit_mask(ctx, fbo.stencil_rbo, unit_mask) {
+        record_gl_error(ctx, GL_INVALID_OPERATION);
+        return false;
+    }
+    if !fbo.depth_stencil_is_rbo && texture_bound_in_unit_mask(ctx, fbo.depth_stencil_rbo, unit_mask) {
+        record_gl_error(ctx, GL_INVALID_OPERATION);
+        return false;
+    }
+    return true;
+}
+
+fn check_single_attrib_for_max_idx(
+    ctx:            WebGlContext&,
+    a:              VertexAttribState&,
+    has_vertex:     bool,
+    max_vertex_idx: u32,
+    instance_count: i32,
+) -> bool {
+    if !a.enabled { return true; }
+    let bidx, bok = lookup_buffer(ctx, a.buffer);
+    guard bok else {
+        record_gl_error(ctx, GL_INVALID_OPERATION);
+        return false;
+    }
+    if a.divisor == 0 && !has_vertex { return true; }
+    let elem_bytes = if a.data_type == GL_INT_2_10_10_10_REV ||
+        a.data_type == GL_UNSIGNED_INT_2_10_10_10_REV {
+        4 as u64
+    } else {
+        (a.size as u64) * attrib_type_byte_size(a.data_type)
+    };
+    guard elem_bytes > 0 else {
+        record_gl_error(ctx, GL_INVALID_OPERATION);
+        return false;
+    }
+    let eff_stride = if a.stride == 0 { elem_bytes } else { a.stride as u64 };
+    let need_idx: u64 = if a.divisor == 0 {
+        max_vertex_idx
+    } else {
+        ((instance_count as u64) - 1) / a.divisor
+    };
+    let buf_len = ctx.buffers[bidx].byte_len;
+    guard a.offset <= buf_len && elem_bytes <= buf_len - a.offset else {
+        record_gl_error(ctx, GL_INVALID_OPERATION);
+        return false;
+    }
+    let avail = buf_len - a.offset - elem_bytes;
+    guard need_idx == 0 || eff_stride <= avail / need_idx else {
+        record_gl_error(ctx, GL_INVALID_OPERATION);
+        return false;
+    }
+    return true;
+}
+
+fn validate_draw_elements_vbo_bounds(
+    ctx:            WebGlContext&,
+    count:          i32,
+    index_type:     u32,
+    offset:         u64,
+    instance_count: i32,
+) -> bool {
+    guard instance_count >= 0 else {
+        record_gl_error(ctx, GL_INVALID_VALUE);
+        return false;
+    }
+    guard validate_draw_elements_bounds(ctx, count, index_type, offset) else { return false; }
+    if count == 0 || instance_count == 0 {
+        return true;
+    }
+    let ebo_h = current_element_array_buffer(ctx);
+    let eidx, eok = lookup_buffer(ctx, ebo_h);
+    guard eok else {
+        record_gl_error(ctx, GL_INVALID_OPERATION);
+        return false;
+    }
+    var max_vertex_idx: u32 = 0;
+    let scan = native_ebo_max_index(
+        ctx.native_handle,
+        ctx.buffers[eidx].native_id,
+        count,
+        index_type,
+        offset,
+        if ctx.primitive_restart_fixed_index_enabled { 1 } else { 0 },
+        max_vertex_idx,
+    );
+    guard scan >= 0 else {
+        record_gl_error(ctx, GL_INVALID_OPERATION);
+        return false;
+    }
+    let has_vertex = scan > 0;
+    if ctx.bound_vao != WEBGL_HANDLE_NONE {
+        let vidx, vok = lookup_vao(ctx, ctx.bound_vao);
+        guard vok else { return true; }
+        for i in 16 {
+            guard check_single_attrib_for_max_idx(
+                ctx,
+                ctx.vaos[vidx].attribs[i],
+                has_vertex,
+                max_vertex_idx,
+                instance_count,
+            ) else {
+                return false;
+            }
+        }
+        return true;
+    }
+    for i in 16 {
+        guard check_single_attrib_for_max_idx(
+            ctx,
+            ctx.default_vao_attribs[i],
+            has_vertex,
+            max_vertex_idx,
+            instance_count,
+        ) else {
+            return false;
+        }
+    }
+    return true;
+}
+
 fn draw_arrays(ctx: WebGlContext&, mode: u32, first: i32, count: i32) {
-    guard ctx.initialized else { return; }
+    guard context_ready(ctx) else { return; }
     guard is_valid_draw_mode(mode) else {
         record_gl_error(ctx, GL_INVALID_ENUM);
         return;
@@ -2360,12 +2657,13 @@ fn draw_arrays(ctx: WebGlContext&, mode: u32, first: i32, count: i32) {
         record_gl_error(ctx, GL_INVALID_OPERATION);
         return;
     }
+    guard validate_draw_feedback_loop(ctx) else { return; }
     guard validate_draw_arrays_vbos(ctx, first, count, false, 1) else { return; }
     native_draw_arrays(ctx.native_handle, mode, first, count);
 }
 
 fn draw_elements(ctx: WebGlContext&, mode: u32, count: i32, index_type: u32, offset: u64) {
-    guard ctx.initialized else { return; }
+    guard context_ready(ctx) else { return; }
     guard is_valid_draw_mode(mode) else {
         record_gl_error(ctx, GL_INVALID_ENUM);
         return;
@@ -2378,7 +2676,8 @@ fn draw_elements(ctx: WebGlContext&, mode: u32, count: i32, index_type: u32, off
         record_gl_error(ctx, GL_INVALID_OPERATION);
         return;
     }
-    guard validate_draw_elements_bounds(ctx, count, index_type, offset) else { return; }
+    guard validate_draw_feedback_loop(ctx) else { return; }
+    guard validate_draw_elements_vbo_bounds(ctx, count, index_type, offset, 1) else { return; }
     native_draw_elements(ctx.native_handle, mode, count, index_type, offset);
 }
 
@@ -2389,7 +2688,7 @@ fn draw_arrays_instanced(
     count:          i32,
     instance_count: i32,
 ) {
-    guard ctx.initialized else { return; }
+    guard context_ready(ctx) else { return; }
     guard is_valid_draw_mode(mode) else {
         record_gl_error(ctx, GL_INVALID_ENUM);
         return;
@@ -2406,6 +2705,7 @@ fn draw_arrays_instanced(
         record_gl_error(ctx, GL_INVALID_OPERATION);
         return;
     }
+    guard validate_draw_feedback_loop(ctx) else { return; }
     guard validate_draw_arrays_vbos(ctx, first, count, true, instance_count) else { return; }
     native_draw_arrays_instanced(ctx.native_handle, mode, first, count, instance_count);
 }
@@ -2418,7 +2718,7 @@ fn draw_elements_instanced(
     offset:         u64,
     instance_count: i32,
 ) {
-    guard ctx.initialized else { return; }
+    guard context_ready(ctx) else { return; }
     guard is_valid_draw_mode(mode) else {
         record_gl_error(ctx, GL_INVALID_ENUM);
         return;
@@ -2431,7 +2731,10 @@ fn draw_elements_instanced(
         record_gl_error(ctx, GL_INVALID_OPERATION);
         return;
     }
-    guard validate_draw_elements_bounds(ctx, count, index_type, offset) else { return; }
+    guard validate_draw_feedback_loop(ctx) else { return; }
+    guard validate_draw_elements_vbo_bounds(ctx, count, index_type, offset, instance_count) else {
+        return;
+    }
     native_draw_elements_instanced(
         ctx.native_handle,
         mode,
@@ -2475,7 +2778,7 @@ fn webgl_read_pixels_rgba(
     height: i32,
     dst:    u8[:],
 ) -> bool {
-    guard ctx.initialized else { return false; }
+    guard context_ready(ctx) else { return false; }
     guard x >= 0 && y >= 0 && width > 0 && height > 0 else {
         record_gl_error(ctx, GL_INVALID_VALUE);
         return false;

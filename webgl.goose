@@ -14,3 +14,4 @@ import gl.context;
 import gl.pipeline_queries;
 import gl.textures_fbo;
 import gl.webgl2;
+import gl.extensions;

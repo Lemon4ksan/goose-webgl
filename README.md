@@ -8,29 +8,33 @@ deterministic software backend when ANGLE shared libraries are unavailable.
 ## Architecture
 
 - [`webgl.goose`](webgl.goose) and [`webgl.build`](webgl.build):
-  package entry point and build sidecar compiling all four `shim/*.c` bridge
+  package entry point and build sidecar compiling all five `shim/*.c` bridge
   translation units.
-- [`gl/constants.goose`](gl/constants.goose): Khronos WebGL 1.0 and WebGL 2.0
-  numeric `const` definitions (605 standard GL enums and limits).
+- [`gl/constants.goose`](gl/constants.goose): Khronos WebGL 1.0, WebGL 2.0, and
+  extension numeric `const` definitions.
 - [`gl/state.goose`](gl/state.goose): `WebGlLimits` fail-closed ceilings,
-  `WebGlContextAttributes`, `WebGlError`, `WebGlBackend`, `WebGlActiveBackend`,
-  generational handle encoding, SoA resource slot tables, `root struct
-  WebGlContext`, handle lookups, and shared enum/size validators.
+  `WebGlContextAttributes`, `WebGlAnglePlatform`, `WebGlError`, `WebGlBackend`,
+  `WebGlActiveBackend`, generational handle encoding, SoA resource slot tables,
+  `root struct WebGlContext`, handle lookups, and shared enum/size validators.
 - [`gl/context.goose`](gl/context.goose): context lifecycle
   (`webgl_create_context`, `webgl_resize`, `webgl_make_current`,
-  `webgl_destroy_context`), core buffers, shaders, programs, textures,
-  samplers, VAOs, FBOs, RBOs, draw commands, sticky `get_error`, and
-  `webgl_read_pixels_rgba`.
+  `webgl_end_frame`, `webgl_destroy_context`), core buffers, shaders, programs,
+  textures, samplers, VAOs, FBOs, RBOs, draw commands with feedback-loop and
+  EBO max-index VBO bounds checks, sticky `get_error` with WebGL context-loss
+  semantics, and `webgl_read_pixels_rgba`.
 - [`gl/pipeline_queries.goose`](gl/pipeline_queries.goose) and
   [`shim/bridge_pipeline_queries.c`](shim/bridge_pipeline_queries.c):
   color/depth/stencil masks, blending, stencil operations, rasterization state,
-  pixel store parameters, shader/program operations and reflection, WebGL 1.0
-  and 2.0 uniforms, generic vertex attributes, `is_*` predicates, `get_*` state
-  and object queries, context attributes/loss, and extension queries.
+  pixel store parameters (`UNPACK_FLIP_Y_WEBGL`,
+  `UNPACK_PREMULTIPLY_ALPHA_WEBGL`), shader/program operations and reflection,
+  WebGL 1.0 and 2.0 uniforms, generic vertex attributes, `is_*` predicates,
+  extension-gated `get_*` state/object queries, context attributes/loss, and
+  `get_extension` / `get_supported_extensions`.
 - [`gl/textures_fbo.goose`](gl/textures_fbo.goose) and
   [`shim/bridge_textures_fbo.c`](shim/bridge_textures_fbo.c):
-  2D/3D/array/compressed/copy/immutable texture storage, PBO-offset texture
-  uploads, sampler parameters and getters, multisample renderbuffers,
+  2D/3D/array/compressed/copy/immutable texture storage with CPU pixel unpack
+  transforms, PBO-offset texture uploads, sampler parameters and getters
+  (including `EXT_texture_filter_anisotropic`), multisample renderbuffers,
   internalformat queries, MRT `draw_buffers`/`read_buffer`, `blit_framebuffer`,
   `clear_buffer*`, `invalidate_*framebuffer`, and general `read_pixels` /
   `read_pixels_pbo`.
@@ -38,13 +42,33 @@ deterministic software backend when ANGLE shared libraries are unavailable.
   [`shim/bridge_webgl2.c`](shim/bridge_webgl2.c):
   buffer copy and readback, indexed UBO/TFB buffer bindings, uniform buffer
   object queries, frag data locations, instanced divisors, integer vertex
-  attribute pointers, `draw_range_elements`, occlusion/TFB queries, fence sync
-  objects, and transform feedback.
+  attribute pointers, `draw_range_elements`, occlusion/TFB/timer queries,
+  fence sync objects, and transform feedback.
+- [`gl/extensions.goose`](gl/extensions.goose) and
+  [`shim/bridge_extensions.c`](shim/bridge_extensions.c):
+  ANGLE requestable-extension activation, `WEBGL_lose_context`
+  (`lose_context`, `restore_context`), `WEBGL_multi_draw`
+  (`multi_draw_*_webgl`), and `EXT_disjoint_timer_query_webgl2`
+  (`query_counter_ext`, `get_query_parameter_u64`,
+  `get_query_counter_bits_ext`).
 - [`shim/angle_bridge_internal.h`](shim/angle_bridge_internal.h) and
   [`shim/angle_bridge.c`](shim/angle_bridge.c):
   dynamic loader (`LoadLibraryA` / `dlopen`) for ANGLE offscreen EGL Pbuffer +
-  GLES 3.0/2.0 contexts, all 234 GLES 2.0/3.0 function pointers, offscreen FBO
-  management, and deterministic software fallback tables.
+  GLES 3.0/2.0 contexts (`eglGetPlatformDisplayEXT`, robust resource
+  initialization, WebGL compatibility mode, robust access), MSAA default FBO
+  with automatic resolve, CPU unpack transforms, EBO shadow buffer scanning,
+  and deterministic software fallback tables.
+
+## Test Suites
+
+1. `tests/webgl_test.goose` — context lifecycle, limits, buffers, shaders, draw validation.
+2. `tests/webgl1_pipeline_test.goose` — WebGL 1.0 pipeline state, uniforms, introspection, queries.
+3. `tests/webgl2_textures_fbo_test.goose` — 2D/3D/array textures, samplers, FBO/RBO, blit, readback.
+4. `tests/webgl2_features_test.goose` — WebGL 2.0 UBOs, instancing, queries, sync, transform feedback.
+5. `tests/webgl_angle_live_test.goose` — live ANGLE GPU end-to-end rendering and WebGL 2.0 checks.
+6. `tests/webgl_extensions_hardening_test.goose` — `WebGlContextAttributes`, MSAA default FBO,
+   `webgl_end_frame`, CPU unpack transforms, feedback-loop/EBO sandbox checks, and extensions
+   on both `SoftwareNull` and live ANGLE GPU.
 
 ## Verification
 
@@ -52,7 +76,8 @@ deterministic software backend when ANGLE shared libraries are unavailable.
 goose format --check .
 goose check webgl.goose
 just shims
-goose-lit sloc . --smells
+goose-lit sloc . --smells --include-tests
+goose-lit crap . --threshold 25.0
 goose-lit tests
 ```
 

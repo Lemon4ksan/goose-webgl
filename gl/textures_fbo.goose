@@ -7,6 +7,7 @@ namespace webgl;
 
 import .constants;
 import .state;
+import .context;
 
 const TF_U64_MAX:     u64 = 0xFFFFFFFFFFFFFFFF;
 const TF_MAX_SAMPLES: i32 = 16;
@@ -483,6 +484,7 @@ fn tf_unpack_row_stride(ctx: WebGlContext&, width: i32, bpp: u64) -> u64, u64, b
     let padded, ok3 = tf_add_u64(stride_raw, align - 1);
     guard ok3 else { return 0, 0, false; }
     let row_stride = (padded / align) * align;
+    guard row_stride > 0 else { return 0, 0, false; }
     return row_raw, row_stride, true;
 }
 
@@ -492,8 +494,10 @@ fn tf_unpack_bytes_2d(ctx: WebGlContext&, width: i32, height: i32, bpp: u64) -> 
     }
     let row_raw, row_stride, ok0 = tf_unpack_row_stride(ctx, width, bpp);
     guard ok0 else { return 0, false; }
-    let skip_r, ok1 = tf_mul_u64(ctx.unpack_skip_rows as u64, row_stride);
-    let skip_p, ok2 = tf_mul_u64(ctx.unpack_skip_pixels as u64, bpp);
+    let skip_rows_u: u64 = if ctx.unpack_skip_rows > 0 { ctx.unpack_skip_rows as u64 } else { 0 };
+    let skip_px_u:   u64 = if ctx.unpack_skip_pixels > 0 { ctx.unpack_skip_pixels as u64 } else { 0 };
+    let skip_r, ok1 = tf_mul_u64(skip_rows_u, row_stride);
+    let skip_p, ok2 = tf_mul_u64(skip_px_u, bpp);
     let rows_bytes, ok3 = tf_mul_u64((height as u64) - 1, row_stride);
     guard ok1 && ok2 && ok3 else { return 0, false; }
     let s1, ok4 = tf_add_u64(skip_r, skip_p);
@@ -512,7 +516,8 @@ fn tf_unpack_bytes_3d(ctx: WebGlContext&, width: i32, height: i32, depth: i32, b
     let img_rows = if ctx.unpack_image_height > 0 { ctx.unpack_image_height as u64 } else { height as u64 };
     let slice_stride, ok2 = tf_mul_u64(img_rows, row_stride);
     guard ok2 else { return 0, false; }
-    let skip_i, ok3 = tf_mul_u64(ctx.unpack_skip_images as u64, slice_stride);
+    let skip_imgs_u: u64 = if ctx.unpack_skip_images > 0 { ctx.unpack_skip_images as u64 } else { 0 };
+    let skip_i, ok3 = tf_mul_u64(skip_imgs_u, slice_stride);
     let depth_bytes, ok4 = tf_mul_u64((depth as u64) - 1, slice_stride);
     guard ok3 && ok4 else { return 0, false; }
     let s1, ok5 = tf_add_u64(base2d, skip_i);
@@ -730,10 +735,13 @@ fn tf_is_tex_param_webgl2(pname: u32) -> bool {
         pname == GL_TEXTURE_COMPARE_FUNC;
 }
 
-fn tf_is_tex_param_valid(pname: u32) -> bool {
+fn tf_is_tex_param_valid(ctx: WebGlContext&, pname: u32) -> bool {
+    if pname == GL_TEXTURE_MAX_ANISOTROPY_EXT {
+        return ctx.ext_anisotropic;
+    }
     return pname == GL_TEXTURE_MIN_FILTER || pname == GL_TEXTURE_MAG_FILTER ||
         pname == GL_TEXTURE_WRAP_S || pname == GL_TEXTURE_WRAP_T ||
-        pname == GL_TEXTURE_MAX_ANISOTROPY_EXT || tf_is_tex_param_webgl2(pname);
+        tf_is_tex_param_webgl2(pname);
 }
 
 fn tf_apply_tex_paramf(slot: TextureSlot&, pname: u32, param: f32) {
@@ -741,6 +749,7 @@ fn tf_apply_tex_paramf(slot: TextureSlot&, pname: u32, param: f32) {
     let uv = iv as! u32;
     if pname == GL_TEXTURE_MIN_LOD { slot.min_lod = param; }
     else if pname == GL_TEXTURE_MAX_LOD { slot.max_lod = param; }
+    else if pname == GL_TEXTURE_MAX_ANISOTROPY_EXT { slot.max_anisotropy = param; }
     else if pname == GL_TEXTURE_MIN_FILTER { slot.min_filter = uv; }
     else if pname == GL_TEXTURE_MAG_FILTER { slot.mag_filter = uv; }
     else if pname == GL_TEXTURE_WRAP_S { slot.wrap_s = uv; }
@@ -752,7 +761,10 @@ fn tf_apply_tex_paramf(slot: TextureSlot&, pname: u32, param: f32) {
     else if pname == GL_TEXTURE_COMPARE_FUNC { slot.compare_func = uv; }
 }
 
-fn tf_is_valid_sampler_pname(pname: u32) -> bool {
+fn tf_is_valid_sampler_pname(ctx: WebGlContext&, pname: u32) -> bool {
+    if pname == GL_TEXTURE_MAX_ANISOTROPY_EXT {
+        return ctx.ext_anisotropic;
+    }
     return pname == GL_TEXTURE_MIN_FILTER || pname == GL_TEXTURE_MAG_FILTER ||
         pname == GL_TEXTURE_WRAP_S || pname == GL_TEXTURE_WRAP_T ||
         pname == GL_TEXTURE_WRAP_R || pname == GL_TEXTURE_MIN_LOD ||
@@ -822,7 +834,7 @@ fn tf_validate_invalidate_attachments(
 // ============================================================================
 
 fn tex_parameterf(ctx: WebGlContext&, target: u32, pname: u32, param: f32) {
-    guard ctx.initialized else { return; }
+    guard context_ready(ctx) else { return; }
     guard is_valid_texture_target(target) else {
         record_gl_error(ctx, GL_INVALID_ENUM);
         return;
@@ -830,12 +842,18 @@ fn tex_parameterf(ctx: WebGlContext&, target: u32, pname: u32, param: f32) {
     if (target == GL_TEXTURE_3D || target == GL_TEXTURE_2D_ARRAY) && !tf_require_webgl2(ctx) {
         return;
     }
-    guard tf_is_tex_param_valid(pname) else {
+    guard tf_is_tex_param_valid(ctx, pname) else {
         record_gl_error(ctx, GL_INVALID_ENUM);
         return;
     }
     if tf_is_tex_param_webgl2(pname) && !tf_require_webgl2(ctx) {
         return;
+    }
+    if pname == GL_TEXTURE_MAX_ANISOTROPY_EXT {
+        guard param >= 1.0 else {
+            record_gl_error(ctx, GL_INVALID_VALUE);
+            return;
+        }
     }
     let th = bound_texture_for_target(ctx, target);
     let idx, ok = lookup_texture(ctx, th);
@@ -858,7 +876,7 @@ fn copy_tex_image_2d(
     height:          i32,
     border:          i32,
 ) {
-    guard ctx.initialized else { return; }
+    guard context_ready(ctx) else { return; }
     guard is_valid_tex_image_2d_target(target) else {
         record_gl_error(ctx, GL_INVALID_ENUM);
         return;
@@ -907,7 +925,7 @@ fn copy_tex_sub_image_2d(
     width:   i32,
     height:  i32,
 ) {
-    guard ctx.initialized else { return; }
+    guard context_ready(ctx) else { return; }
     guard is_valid_tex_image_2d_target(target) else {
         record_gl_error(ctx, GL_INVALID_ENUM);
         return;
@@ -950,7 +968,7 @@ fn copy_tex_sub_image_3d(
     width:   i32,
     height:  i32,
 ) {
-    guard ctx.initialized && tf_require_webgl2(ctx) else { return; }
+    guard context_ready(ctx) && tf_require_webgl2(ctx) else { return; }
     guard is_valid_tex_image_3d_target(target) else {
         record_gl_error(ctx, GL_INVALID_ENUM);
         return;
@@ -994,7 +1012,7 @@ fn compressed_tex_image_2d(
     border:          i32,
     data:            const u8[:],
 ) {
-    guard ctx.initialized else { return; }
+    guard context_ready(ctx) else { return; }
     guard is_valid_tex_image_2d_target(target) && tf_compressed_block_bytes(internal_format) > 0 else {
         record_gl_error(ctx, GL_INVALID_ENUM);
         return;
@@ -1040,7 +1058,7 @@ fn compressed_tex_sub_image_2d(
     format:  u32,
     data:    const u8[:],
 ) {
-    guard ctx.initialized else { return; }
+    guard context_ready(ctx) else { return; }
     guard is_valid_tex_image_2d_target(target) && tf_compressed_block_bytes(format) > 0 else {
         record_gl_error(ctx, GL_INVALID_ENUM);
         return;
@@ -1088,7 +1106,7 @@ fn compressed_tex_image_3d(
     border:          i32,
     data:            const u8[:],
 ) {
-    guard ctx.initialized && tf_require_webgl2(ctx) else { return; }
+    guard context_ready(ctx) && tf_require_webgl2(ctx) else { return; }
     guard is_valid_tex_image_3d_target(target) && tf_compressed_block_bytes(internal_format) > 0 else {
         record_gl_error(ctx, GL_INVALID_ENUM);
         return;
@@ -1136,7 +1154,7 @@ fn compressed_tex_sub_image_3d(
     format:  u32,
     data:    const u8[:],
 ) {
-    guard ctx.initialized && tf_require_webgl2(ctx) else { return; }
+    guard context_ready(ctx) && tf_require_webgl2(ctx) else { return; }
     guard is_valid_tex_image_3d_target(target) && tf_compressed_block_bytes(format) > 0 else {
         record_gl_error(ctx, GL_INVALID_ENUM);
         return;
@@ -1211,7 +1229,7 @@ fn tex_storage_2d(
     width:           i32,
     height:          i32,
 ) {
-    guard ctx.initialized && tf_require_webgl2(ctx) else { return; }
+    guard context_ready(ctx) && tf_require_webgl2(ctx) else { return; }
     guard tf_validate_storage_2d_args(ctx, target, levels, internal_format, width, height) else {
         return;
     }
@@ -1275,7 +1293,7 @@ fn tex_storage_3d(
     height:          i32,
     depth:           i32,
 ) {
-    guard ctx.initialized && tf_require_webgl2(ctx) else { return; }
+    guard context_ready(ctx) && tf_require_webgl2(ctx) else { return; }
     guard tf_validate_storage_3d_args(ctx, target, levels, internal_format, width, height, depth) else {
         return;
     }
@@ -1313,7 +1331,7 @@ fn tex_image_3d(
     pixel_type:      u32,
     pixels:          const u8[:],
 ) {
-    guard ctx.initialized && tf_require_webgl2(ctx) else { return; }
+    guard context_ready(ctx) && tf_require_webgl2(ctx) else { return; }
     guard is_valid_tex_image_3d_target(target) else {
         record_gl_error(ctx, GL_INVALID_ENUM);
         return;
@@ -1359,6 +1377,11 @@ fn tex_image_3d(
     ) else {
         return;
     }
+    native_set_unpack_flags(
+        ctx.native_handle,
+        if ctx.unpack_flip_y { 1 } else { 0 },
+        if ctx.unpack_premultiply_alpha { 1 } else { 0 },
+    );
     native_tex_image_3d(
         ctx.native_handle, target, level, internal_format, width, height, depth, border,
         format, pixel_type, pixels,
@@ -1379,7 +1402,7 @@ fn tex_sub_image_3d(
     pixel_type: u32,
     pixels:     const u8[:],
 ) {
-    guard ctx.initialized && tf_require_webgl2(ctx) else { return; }
+    guard context_ready(ctx) && tf_require_webgl2(ctx) else { return; }
     guard is_valid_tex_image_3d_target(target) else {
         record_gl_error(ctx, GL_INVALID_ENUM);
         return;
@@ -1418,6 +1441,11 @@ fn tex_sub_image_3d(
         record_gl_error(ctx, GL_INVALID_OPERATION);
         return;
     }
+    native_set_unpack_flags(
+        ctx.native_handle,
+        if ctx.unpack_flip_y { 1 } else { 0 },
+        if ctx.unpack_premultiply_alpha { 1 } else { 0 },
+    );
     native_tex_sub_image_3d(
         ctx.native_handle, target, level, xoffset, yoffset, zoffset, width, height, depth,
         format, pixel_type, pixels,
@@ -1438,7 +1466,7 @@ fn tex_image_2d_pbo(
     pixel_type:      u32,
     pbo_offset:      u64,
 ) {
-    guard ctx.initialized && tf_require_webgl2(ctx) else { return; }
+    guard context_ready(ctx) && tf_require_webgl2(ctx) else { return; }
     guard is_valid_tex_image_2d_target(target) else {
         record_gl_error(ctx, GL_INVALID_ENUM);
         return;
@@ -1490,7 +1518,7 @@ fn tex_sub_image_2d_pbo(
     pixel_type: u32,
     pbo_offset: u64,
 ) {
-    guard ctx.initialized && tf_require_webgl2(ctx) else { return; }
+    guard context_ready(ctx) && tf_require_webgl2(ctx) else { return; }
     guard is_valid_tex_image_2d_target(target) else {
         record_gl_error(ctx, GL_INVALID_ENUM);
         return;
@@ -1541,7 +1569,7 @@ fn tex_image_3d_pbo(
     pixel_type:      u32,
     pbo_offset:      u64,
 ) {
-    guard ctx.initialized && tf_require_webgl2(ctx) else { return; }
+    guard context_ready(ctx) && tf_require_webgl2(ctx) else { return; }
     guard is_valid_tex_image_3d_target(target) else {
         record_gl_error(ctx, GL_INVALID_ENUM);
         return;
@@ -1601,7 +1629,7 @@ fn tex_sub_image_3d_pbo(
     pixel_type: u32,
     pbo_offset: u64,
 ) {
-    guard ctx.initialized && tf_require_webgl2(ctx) else { return; }
+    guard context_ready(ctx) && tf_require_webgl2(ctx) else { return; }
     guard is_valid_tex_image_3d_target(target) else {
         record_gl_error(ctx, GL_INVALID_ENUM);
         return;
@@ -1653,7 +1681,7 @@ fn compressed_tex_image_2d_pbo(
     image_size:      i32,
     pbo_offset:      u64,
 ) {
-    guard ctx.initialized && tf_require_webgl2(ctx) else { return; }
+    guard context_ready(ctx) && tf_require_webgl2(ctx) else { return; }
     guard is_valid_tex_image_2d_target(target) && tf_compressed_block_bytes(internal_format) > 0 else {
         record_gl_error(ctx, GL_INVALID_ENUM);
         return;
@@ -1699,7 +1727,7 @@ fn compressed_tex_sub_image_2d_pbo(
     image_size: i32,
     pbo_offset: u64,
 ) {
-    guard ctx.initialized && tf_require_webgl2(ctx) else { return; }
+    guard context_ready(ctx) && tf_require_webgl2(ctx) else { return; }
     guard is_valid_tex_image_2d_target(target) && tf_compressed_block_bytes(format) > 0 else {
         record_gl_error(ctx, GL_INVALID_ENUM);
         return;
@@ -1745,7 +1773,7 @@ fn compressed_tex_image_3d_pbo(
     image_size:      i32,
     pbo_offset:      u64,
 ) {
-    guard ctx.initialized && tf_require_webgl2(ctx) else { return; }
+    guard context_ready(ctx) && tf_require_webgl2(ctx) else { return; }
     guard is_valid_tex_image_3d_target(target) && tf_compressed_block_bytes(internal_format) > 0 else {
         record_gl_error(ctx, GL_INVALID_ENUM);
         return;
@@ -1794,7 +1822,7 @@ fn compressed_tex_sub_image_3d_pbo(
     image_size: i32,
     pbo_offset: u64,
 ) {
-    guard ctx.initialized && tf_require_webgl2(ctx) else { return; }
+    guard context_ready(ctx) && tf_require_webgl2(ctx) else { return; }
     guard is_valid_tex_image_3d_target(target) && tf_compressed_block_bytes(format) > 0 else {
         record_gl_error(ctx, GL_INVALID_ENUM);
         return;
@@ -1836,7 +1864,7 @@ fn compressed_tex_sub_image_3d_pbo(
 // ============================================================================
 
 fn is_sampler(ctx: WebGlContext&, handle: u32) -> bool {
-    guard ctx.initialized && tf_require_webgl2(ctx) else { return false; }
+    guard context_ready(ctx) && tf_require_webgl2(ctx) else { return false; }
     if handle == WEBGL_HANDLE_NONE {
         return false;
     }
@@ -1846,10 +1874,16 @@ fn is_sampler(ctx: WebGlContext&, handle: u32) -> bool {
 }
 
 fn sampler_parameteri(ctx: WebGlContext&, sampler: u32, pname: u32, param: i32) {
-    guard ctx.initialized && tf_require_webgl2(ctx) else { return; }
-    guard tf_is_valid_sampler_pname(pname) else {
+    guard context_ready(ctx) && tf_require_webgl2(ctx) else { return; }
+    guard tf_is_valid_sampler_pname(ctx, pname) else {
         record_gl_error(ctx, GL_INVALID_ENUM);
         return;
+    }
+    if pname == GL_TEXTURE_MAX_ANISOTROPY_EXT {
+        guard param >= 1 else {
+            record_gl_error(ctx, GL_INVALID_VALUE);
+            return;
+        }
     }
     let idx, ok = lookup_sampler(ctx, sampler);
     guard ok else {
@@ -1867,14 +1901,21 @@ fn sampler_parameteri(ctx: WebGlContext&, sampler: u32, pname: u32, param: i32) 
     else if pname == GL_TEXTURE_MAX_LOD { slot.max_lod = param; }
     else if pname == GL_TEXTURE_COMPARE_MODE { slot.compare_mode = uv; }
     else if pname == GL_TEXTURE_COMPARE_FUNC { slot.compare_func = uv; }
+    else if pname == GL_TEXTURE_MAX_ANISOTROPY_EXT { slot.max_anisotropy = param; }
     native_sampler_parameteri(ctx.native_handle, slot.native_id, pname, param);
 }
 
 fn sampler_parameterf(ctx: WebGlContext&, sampler: u32, pname: u32, param: f32) {
-    guard ctx.initialized && tf_require_webgl2(ctx) else { return; }
-    guard tf_is_valid_sampler_pname(pname) else {
+    guard context_ready(ctx) && tf_require_webgl2(ctx) else { return; }
+    guard tf_is_valid_sampler_pname(ctx, pname) else {
         record_gl_error(ctx, GL_INVALID_ENUM);
         return;
+    }
+    if pname == GL_TEXTURE_MAX_ANISOTROPY_EXT {
+        guard param >= 1.0 else {
+            record_gl_error(ctx, GL_INVALID_VALUE);
+            return;
+        }
     }
     let idx, ok = lookup_sampler(ctx, sampler);
     guard ok else {
@@ -1885,6 +1926,7 @@ fn sampler_parameterf(ctx: WebGlContext&, sampler: u32, pname: u32, param: f32) 
     let uv = (param as! i32) as! u32;
     if pname == GL_TEXTURE_MIN_LOD { slot.min_lod = param; }
     else if pname == GL_TEXTURE_MAX_LOD { slot.max_lod = param; }
+    else if pname == GL_TEXTURE_MAX_ANISOTROPY_EXT { slot.max_anisotropy = param; }
     else if pname == GL_TEXTURE_MIN_FILTER { slot.min_filter = uv; }
     else if pname == GL_TEXTURE_MAG_FILTER { slot.mag_filter = uv; }
     else if pname == GL_TEXTURE_WRAP_S { slot.wrap_s = uv; }
@@ -1896,8 +1938,8 @@ fn sampler_parameterf(ctx: WebGlContext&, sampler: u32, pname: u32, param: f32) 
 }
 
 fn get_sampler_parameter_i32(ctx: WebGlContext&, sampler: u32, pname: u32) -> i32 {
-    guard ctx.initialized && tf_require_webgl2(ctx) else { return 0; }
-    guard tf_is_valid_sampler_pname(pname) else {
+    guard context_ready(ctx) && tf_require_webgl2(ctx) else { return 0; }
+    guard tf_is_valid_sampler_pname(ctx, pname) else {
         record_gl_error(ctx, GL_INVALID_ENUM);
         return 0;
     }
@@ -1919,12 +1961,13 @@ fn get_sampler_parameter_i32(ctx: WebGlContext&, sampler: u32, pname: u32) -> i3
     if pname == GL_TEXTURE_MAX_LOD { return slot.max_lod as! i32; }
     if pname == GL_TEXTURE_COMPARE_MODE { return slot.compare_mode as! i32; }
     if pname == GL_TEXTURE_COMPARE_FUNC { return slot.compare_func as! i32; }
+    if pname == GL_TEXTURE_MAX_ANISOTROPY_EXT { return slot.max_anisotropy as! i32; }
     return 0;
 }
 
 fn get_sampler_parameter_f32(ctx: WebGlContext&, sampler: u32, pname: u32) -> f32 {
-    guard ctx.initialized && tf_require_webgl2(ctx) else { return 0.0; }
-    guard tf_is_valid_sampler_pname(pname) else {
+    guard context_ready(ctx) && tf_require_webgl2(ctx) else { return 0.0; }
+    guard tf_is_valid_sampler_pname(ctx, pname) else {
         record_gl_error(ctx, GL_INVALID_ENUM);
         return 0.0;
     }
@@ -1939,6 +1982,7 @@ fn get_sampler_parameter_f32(ctx: WebGlContext&, sampler: u32, pname: u32) -> f3
     }
     if pname == GL_TEXTURE_MIN_LOD { return slot.min_lod; }
     if pname == GL_TEXTURE_MAX_LOD { return slot.max_lod; }
+    if pname == GL_TEXTURE_MAX_ANISOTROPY_EXT { return slot.max_anisotropy; }
     if pname == GL_TEXTURE_MIN_FILTER { return slot.min_filter as! i32; }
     if pname == GL_TEXTURE_MAG_FILTER { return slot.mag_filter as! i32; }
     if pname == GL_TEXTURE_WRAP_S { return slot.wrap_s as! i32; }
@@ -1961,7 +2005,7 @@ fn renderbuffer_storage_multisample(
     width:           i32,
     height:          i32,
 ) {
-    guard ctx.initialized && tf_require_webgl2(ctx) else { return; }
+    guard context_ready(ctx) && tf_require_webgl2(ctx) else { return; }
     guard target == GL_RENDERBUFFER else {
         record_gl_error(ctx, GL_INVALID_ENUM);
         return;
@@ -2009,7 +2053,7 @@ fn get_internalformat_parameter(
     pname:           u32,
     dst:             i32[:],
 ) -> i32 {
-    guard ctx.initialized && tf_require_webgl2(ctx) else { return 0; }
+    guard context_ready(ctx) && tf_require_webgl2(ctx) else { return 0; }
     guard target == GL_RENDERBUFFER &&
         (pname == GL_SAMPLES || pname == GL_NUM_SAMPLE_COUNTS) &&
         rbo_bytes_per_pixel(internal_format) > 0 else {
@@ -2028,7 +2072,7 @@ fn framebuffer_texture_layer(
     level:      i32,
     layer:      i32,
 ) {
-    guard ctx.initialized && tf_require_webgl2(ctx) else { return; }
+    guard context_ready(ctx) && tf_require_webgl2(ctx) else { return; }
     guard is_valid_fbo_target(target) && is_valid_fbo_attachment(attachment) else {
         record_gl_error(ctx, GL_INVALID_ENUM);
         return;
@@ -2075,7 +2119,7 @@ fn blit_framebuffer(
     mask:   u32,
     filter: u32,
 ) {
-    guard ctx.initialized && tf_require_webgl2(ctx) else { return; }
+    guard context_ready(ctx) && tf_require_webgl2(ctx) else { return; }
     let allowed = GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT;
     guard (mask & ~allowed) == 0 else {
         record_gl_error(ctx, GL_INVALID_VALUE);
@@ -2134,7 +2178,7 @@ fn tf_read_buffer_fbo(ctx: WebGlContext&, src: u32) {
 }
 
 fn read_buffer(ctx: WebGlContext&, src: u32) {
-    guard ctx.initialized && tf_require_webgl2(ctx) else { return; }
+    guard context_ready(ctx) && tf_require_webgl2(ctx) else { return; }
     if ctx.bound_read_fbo == WEBGL_HANDLE_NONE {
         tf_read_buffer_default(ctx, src);
         return;
@@ -2189,7 +2233,7 @@ fn tf_draw_buffers_fbo(ctx: WebGlContext&, buffers: const u32[:]) {
 }
 
 fn draw_buffers(ctx: WebGlContext&, buffers: const u32[:]) {
-    guard ctx.initialized && tf_require_webgl2(ctx) else { return; }
+    guard context_ready(ctx) && tf_require_webgl2(ctx) else { return; }
     guard buffers.len >= 0 && buffers.len <= WEBGL_MAX_DRAW_BUFFERS else {
         record_gl_error(ctx, GL_INVALID_VALUE);
         return;
@@ -2202,7 +2246,7 @@ fn draw_buffers(ctx: WebGlContext&, buffers: const u32[:]) {
 }
 
 fn clear_bufferfv(ctx: WebGlContext&, buffer: u32, drawbuffer: i32, values: const f32[:]) {
-    guard ctx.initialized && tf_require_webgl2(ctx) else { return; }
+    guard context_ready(ctx) && tf_require_webgl2(ctx) else { return; }
     if buffer == GL_COLOR {
         guard drawbuffer >= 0 && drawbuffer < (WEBGL_MAX_DRAW_BUFFERS as! i32) && values.len >= 4 else {
             record_gl_error(ctx, GL_INVALID_VALUE);
@@ -2225,7 +2269,7 @@ fn clear_bufferfv(ctx: WebGlContext&, buffer: u32, drawbuffer: i32, values: cons
 }
 
 fn clear_bufferiv(ctx: WebGlContext&, buffer: u32, drawbuffer: i32, values: const i32[:]) {
-    guard ctx.initialized && tf_require_webgl2(ctx) else { return; }
+    guard context_ready(ctx) && tf_require_webgl2(ctx) else { return; }
     if buffer == GL_COLOR {
         guard drawbuffer >= 0 && drawbuffer < (WEBGL_MAX_DRAW_BUFFERS as! i32) && values.len >= 4 else {
             record_gl_error(ctx, GL_INVALID_VALUE);
@@ -2248,7 +2292,7 @@ fn clear_bufferiv(ctx: WebGlContext&, buffer: u32, drawbuffer: i32, values: cons
 }
 
 fn clear_bufferuiv(ctx: WebGlContext&, buffer: u32, drawbuffer: i32, values: const u32[:]) {
-    guard ctx.initialized && tf_require_webgl2(ctx) else { return; }
+    guard context_ready(ctx) && tf_require_webgl2(ctx) else { return; }
     guard buffer == GL_COLOR else {
         record_gl_error(ctx, GL_INVALID_ENUM);
         return;
@@ -2265,7 +2309,7 @@ fn clear_bufferuiv(ctx: WebGlContext&, buffer: u32, drawbuffer: i32, values: con
 }
 
 fn clear_bufferfi(ctx: WebGlContext&, buffer: u32, drawbuffer: i32, depth: f32, stencil: i32) {
-    guard ctx.initialized && tf_require_webgl2(ctx) else { return; }
+    guard context_ready(ctx) && tf_require_webgl2(ctx) else { return; }
     guard buffer == GL_DEPTH_STENCIL else {
         record_gl_error(ctx, GL_INVALID_ENUM);
         return;
@@ -2278,7 +2322,7 @@ fn clear_bufferfi(ctx: WebGlContext&, buffer: u32, drawbuffer: i32, depth: f32, 
 }
 
 fn invalidate_framebuffer(ctx: WebGlContext&, target: u32, attachments: const u32[:]) {
-    guard ctx.initialized && tf_require_webgl2(ctx) else { return; }
+    guard context_ready(ctx) && tf_require_webgl2(ctx) else { return; }
     guard is_valid_fbo_target(target) else {
         record_gl_error(ctx, GL_INVALID_ENUM);
         return;
@@ -2299,7 +2343,7 @@ fn invalidate_sub_framebuffer(
     width:       i32,
     height:      i32,
 ) {
-    guard ctx.initialized && tf_require_webgl2(ctx) else { return; }
+    guard context_ready(ctx) && tf_require_webgl2(ctx) else { return; }
     guard is_valid_fbo_target(target) else {
         record_gl_error(ctx, GL_INVALID_ENUM);
         return;
@@ -2362,7 +2406,7 @@ fn read_pixels(
     pixel_type: u32,
     dst:        u8[:],
 ) {
-    guard ctx.initialized else { return; }
+    guard context_ready(ctx) else { return; }
     guard ctx.bound_pixel_pack_buffer == WEBGL_HANDLE_NONE else {
         record_gl_error(ctx, GL_INVALID_OPERATION);
         return;
@@ -2389,7 +2433,7 @@ fn read_pixels_pbo(
     pixel_type: u32,
     pbo_offset: u64,
 ) {
-    guard ctx.initialized && tf_require_webgl2(ctx) else { return; }
+    guard context_ready(ctx) && tf_require_webgl2(ctx) else { return; }
     let pidx, pok = lookup_buffer(ctx, ctx.bound_pixel_pack_buffer);
     guard pok else {
         record_gl_error(ctx, GL_INVALID_OPERATION);

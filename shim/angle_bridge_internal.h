@@ -130,10 +130,24 @@ typedef void         *WebGlSync;
 #define WEBGL_EGL_PBUFFER_BIT            0x0001
 #define WEBGL_EGL_OPENGL_ES2_BIT         0x0004
 #define WEBGL_EGL_OPENGL_ES3_BIT         0x0040
-#define WEBGL_EGL_WIDTH                  0x3057
-#define WEBGL_EGL_HEIGHT                 0x3056
-#define WEBGL_EGL_OPENGL_ES_API          0x30A0u
-#define WEBGL_EGL_CONTEXT_CLIENT_VERSION 0x3098
+#define WEBGL_EGL_WIDTH                                        0x3057
+#define WEBGL_EGL_HEIGHT                                       0x3056
+#define WEBGL_EGL_EXTENSIONS                                   0x3055
+#define WEBGL_EGL_OPENGL_ES_API                                0x30A0u
+#define WEBGL_EGL_CONTEXT_CLIENT_VERSION                       0x3098
+#define WEBGL_EGL_CONTEXT_OPENGL_ROBUST_ACCESS_EXT             0x30BF
+#define WEBGL_EGL_PLATFORM_ANGLE_ANGLE                         0x3202
+#define WEBGL_EGL_PLATFORM_ANGLE_TYPE_ANGLE                    0x3203
+#define WEBGL_EGL_PLATFORM_ANGLE_TYPE_DEFAULT_ANGLE            0x3206
+#define WEBGL_EGL_PLATFORM_ANGLE_TYPE_D3D11_ANGLE              0x3208
+#define WEBGL_EGL_PLATFORM_ANGLE_DEVICE_TYPE_ANGLE             0x3209
+#define WEBGL_EGL_PLATFORM_ANGLE_TYPE_OPENGL_ANGLE             0x320D
+#define WEBGL_EGL_PLATFORM_ANGLE_TYPE_OPENGLES_ANGLE           0x320E
+#define WEBGL_EGL_CONTEXT_WEBGL_COMPATIBILITY_ANGLE            0x33AC
+#define WEBGL_EGL_PLATFORM_ANGLE_TYPE_VULKAN_ANGLE             0x3450
+#define WEBGL_EGL_ROBUST_RESOURCE_INITIALIZATION_ANGLE         0x3453
+#define WEBGL_EGL_PLATFORM_ANGLE_DEVICE_TYPE_SWIFTSHADER_ANGLE 0x3487
+#define WEBGL_EGL_PLATFORM_ANGLE_TYPE_METAL_ANGLE              0x3489
 
 #define WEBGL_GL_NONE                                0x0000u
 #define WEBGL_GL_NO_ERROR                            0x0000u
@@ -240,7 +254,14 @@ typedef void         *WebGlSync;
 #define WEBGL_GL_STENCIL_ATTACHMENT                  0x8D20u
 #define WEBGL_GL_DEPTH_STENCIL_ATTACHMENT            0x821Au
 #define WEBGL_GL_DEPTH_COMPONENT16                   0x81A5u
+#define WEBGL_GL_DEPTH_COMPONENT24                   0x81A6u
 #define WEBGL_GL_DEPTH24_STENCIL8                    0x88F0u
+#define WEBGL_GL_STENCIL_INDEX8                      0x8D48u
+#define WEBGL_GL_RGBA8                               0x8058u
+#define WEBGL_GL_MAX_SAMPLES                         0x8D57u
+#define WEBGL_GL_RASTERIZER_DISCARD                  0x8C89u
+#define WEBGL_GL_FRONT                               0x0404u
+#define WEBGL_GL_BACK                                0x0405u
 #define WEBGL_GL_FRAMEBUFFER_COMPLETE                0x8CD5u
 #define WEBGL_GL_FRAMEBUFFER_INCOMPLETE_MISSING      0x8CD7u
 #define WEBGL_GL_SIGNALED                            0x9119u
@@ -248,6 +269,16 @@ typedef void         *WebGlSync;
 #define WEBGL_GL_ALREADY_SIGNALED                    0x911Au
 #define WEBGL_GL_CONDITION_SATISFIED                 0x911Cu
 #define WEBGL_GL_SYNC_GPU_COMMANDS_COMPLETE          0x9117u
+#define WEBGL_GL_TEXTURE_MAX_ANISOTROPY_EXT          0x84FEu
+#define WEBGL_GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT      0x84FFu
+#define WEBGL_GL_COMPLETION_STATUS_KHR               0x91B1u
+#define WEBGL_GL_QUERY_COUNTER_BITS_EXT              0x8864u
+#define WEBGL_GL_TIME_ELAPSED_EXT                    0x88BFu
+#define WEBGL_GL_TIMESTAMP_EXT                       0x8E28u
+#define WEBGL_GL_GPU_DISJOINT_EXT                    0x8FBBu
+#define WEBGL_GL_UNPACK_FLIP_Y_WEBGL                 0x9240u
+#define WEBGL_GL_UNPACK_PREMULTIPLY_ALPHA_WEBGL      0x9241u
+#define WEBGL_GL_ACTIVE_UNIFORMS                     0x8B86u
 
 enum {
     WEBGL_REQ_AUTO_ANGLE    = 0,
@@ -259,6 +290,24 @@ enum {
     WEBGL_ACTIVE_ANGLE_GLES3   = 1,
     WEBGL_ACTIVE_ANGLE_GLES2   = 2,
     WEBGL_ACTIVE_SOFTWARE_NULL = 3
+};
+
+enum {
+    WEBGL_ATTR_ALPHA                   = 1u << 0,
+    WEBGL_ATTR_DEPTH                   = 1u << 1,
+    WEBGL_ATTR_STENCIL                 = 1u << 2,
+    WEBGL_ATTR_ANTIALIAS               = 1u << 3,
+    WEBGL_ATTR_PREMULTIPLIED_ALPHA     = 1u << 4,
+    WEBGL_ATTR_PRESERVE_DRAWING_BUFFER = 1u << 5
+};
+
+enum {
+    WEBGL_PLATFORM_AUTO        = 0,
+    WEBGL_PLATFORM_D3D11       = 1,
+    WEBGL_PLATFORM_VULKAN      = 2,
+    WEBGL_PLATFORM_METAL       = 3,
+    WEBGL_PLATFORM_OPENGL      = 4,
+    WEBGL_PLATFORM_SWIFTSHADER = 5
 };
 
 // ============================================================================
@@ -277,6 +326,9 @@ typedef struct {
     WebGlEglBool    (WEBGL_APIENTRY *eglDestroyContext)(WebGlEglDisplay dpy, WebGlEglContext ctx);
     WebGlEglBool    (WEBGL_APIENTRY *eglMakeCurrent)(WebGlEglDisplay dpy, WebGlEglSurface draw, WebGlEglSurface read, WebGlEglContext ctx);
     void           *(WEBGL_APIENTRY *eglGetProcAddress)(const char *procname);
+    // Optional EGL 1.4/1.5 / ANGLE platform extension entry points
+    const char     *(WEBGL_APIENTRY *eglQueryString)(WebGlEglDisplay dpy, WebGlEglInt name);
+    WebGlEglDisplay (WEBGL_APIENTRY *eglGetPlatformDisplayEXT)(WebGlEglEnum platform, void *native_display, const WebGlEglInt *attrib_list);
 } WebGlEglApi;
 
 typedef struct {
@@ -537,6 +589,15 @@ typedef struct {
     void            (WEBGL_APIENTRY *glResumeTransformFeedback)(void);
     void            (WEBGL_APIENTRY *glTransformFeedbackVaryings)(WebGlUint program, WebGlSizei count, const char *const *varyings, WebGlEnum bufferMode);
     void            (WEBGL_APIENTRY *glGetTransformFeedbackVarying)(WebGlUint program, WebGlUint index, WebGlSizei bufSize, WebGlSizei *length, WebGlSizei *size, WebGlEnum *type, char *name);
+
+    // ---- Optional GLES / ANGLE / WebGL extension entry points --------------
+    void            (WEBGL_APIENTRY *glRequestExtensionANGLE)(const char *name);
+    void            (WEBGL_APIENTRY *glQueryCounterEXT)(WebGlUint id, WebGlEnum target);
+    void            (WEBGL_APIENTRY *glGetQueryObjectui64vEXT)(WebGlUint id, WebGlEnum pname, WebGlUint64 *params);
+    void            (WEBGL_APIENTRY *glMultiDrawArraysANGLE)(WebGlEnum mode, const WebGlInt *firsts, const WebGlSizei *counts, WebGlSizei drawcount);
+    void            (WEBGL_APIENTRY *glMultiDrawElementsANGLE)(WebGlEnum mode, const WebGlSizei *counts, WebGlEnum type, const void *const *indices, WebGlSizei drawcount);
+    void            (WEBGL_APIENTRY *glMultiDrawArraysInstancedANGLE)(WebGlEnum mode, const WebGlInt *firsts, const WebGlSizei *counts, const WebGlSizei *instanceCounts, WebGlSizei drawcount);
+    void            (WEBGL_APIENTRY *glMultiDrawElementsInstancedANGLE)(WebGlEnum mode, const WebGlSizei *counts, WebGlEnum type, const void *const *indices, const WebGlSizei *instanceCounts, WebGlSizei drawcount);
 } WebGlGlesApi;
 
 // ============================================================================
@@ -589,6 +650,7 @@ typedef struct {
     float     max_lod;
     int32_t   compare_mode;
     int32_t   compare_func;
+    float     max_anisotropy;
     int       immutable;
     uint32_t  levels;
     uint8_t  *rgba;
@@ -618,6 +680,9 @@ typedef struct {
     uint32_t  tf_varying_count;
     char      tf_varyings[WEBGL_MAX_TF_VARYINGS][WEBGL_MAX_TF_NAME_BYTES];
     char      info_log[256];
+    int32_t   sampler_locs[32];
+    int32_t   sampler_units[32];
+    uint32_t  sampler_count;
 } SwProgram;
 
 typedef struct {
@@ -662,6 +727,7 @@ typedef struct {
     float     max_lod;
     int32_t   compare_mode;
     int32_t   compare_func;
+    float     max_anisotropy;
 } SwSampler;
 
 typedef struct {
@@ -671,6 +737,7 @@ typedef struct {
     int       begun;
     int       available;
     uint32_t  result;
+    uint64_t  result_u64;
 } SwQuery;
 
 typedef struct {
@@ -696,6 +763,9 @@ typedef struct {
     int32_t         backend_kind;
     uint32_t        width;
     uint32_t        height;
+    uint32_t        attr_flags;
+    int32_t         requested_platform;
+    uint64_t        max_vram_bytes;
 
     // ANGLE/EGL state
     WebGlLibHandle  egl_lib;
@@ -708,6 +778,14 @@ typedef struct {
     WebGlUint       default_fbo;
     WebGlUint       default_color_tex;
     WebGlUint       default_depth_rbo;
+    WebGlUint       default_msaa_fbo;
+    WebGlUint       default_msaa_color_rbo;
+    WebGlUint       default_msaa_depth_rbo;
+    int             default_msaa_active;
+    int32_t         default_msaa_samples;
+    int             angle_webgl_compat;
+    int             angle_robust_init;
+    int             angle_robust_access;
 
     // Tracked bindings & pipeline/pixel-store state (shared with SoftwareNull)
     uint8_t        *sw_rgba;
@@ -723,6 +801,7 @@ typedef struct {
     uint32_t        stencil_mask_front;
     uint32_t        stencil_mask_back;
     int             scissor_enabled;
+    int             rasterizer_discard;
     int32_t         scissor_x;
     int32_t         scissor_y;
     int32_t         scissor_w;
@@ -741,6 +820,8 @@ typedef struct {
     int32_t         unpack_skip_rows;
     int32_t         unpack_image_height;
     int32_t         unpack_skip_images;
+    int             unpack_flip_y;
+    int             unpack_premultiply_alpha;
 
     uint32_t        next_sw_id;
     uint32_t        active_tex_unit;
@@ -784,6 +865,34 @@ typedef struct {
 
 BridgeCtx *webgl_internal_lookup_ctx(uint32_t handle);
 int        webgl_internal_is_angle_ctx(const BridgeCtx *c);
+WebGlUint  webgl_internal_default_draw_fbo(const BridgeCtx *c);
+WebGlUint  webgl_internal_default_read_fbo(const BridgeCtx *c);
+void       webgl_internal_resolve_default_fbo(BridgeCtx *c);
+uint8_t   *webgl_internal_prepare_unpack_pixels_ex(
+    const BridgeCtx *c,
+    uint32_t         width,
+    uint32_t         height,
+    uint32_t         depth,
+    uint32_t         format,
+    uint32_t         pixel_type,
+    const uint8_t   *src,
+    size_t           src_len,
+    int              is_3d,
+    int             *out_allocated
+);
+uint8_t   *webgl_internal_prepare_unpack_pixels(
+    const BridgeCtx *c,
+    uint32_t         width,
+    uint32_t         height,
+    uint32_t         depth,
+    uint32_t         format,
+    uint32_t         pixel_type,
+    const uint8_t   *src,
+    size_t           src_len,
+    int             *out_allocated
+);
+void       webgl_internal_push_tight_unpack(const BridgeCtx *c, int is_3d);
+void       webgl_internal_pop_tight_unpack(const BridgeCtx *c, int is_3d);
 
 int        webgl_internal_bytes_ro_valid(WebGlBytesRo s);
 int        webgl_internal_bytes_rw_valid(WebGlBytesRw s);

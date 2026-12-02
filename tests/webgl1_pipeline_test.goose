@@ -736,6 +736,7 @@ fn test_predicates_getters_and_extensions(t: lit::T&) {
         sub.assert_true(webgl::get_parameter_str(ctx, webgl::GL_VERSION, str_out), "GL_VERSION");
         sub.assert_true(str_out.len > 0, "version string non-empty");
         sub.assert_true(webgl::get_parameter_str(ctx, webgl::GL_SHADING_LANGUAGE_VERSION, str_out), "GLSL version");
+        sub.assert_true(webgl::get_extension(ctx, "WEBGL_debug_renderer_info"), "enable debug renderer info");
         sub.assert_true(webgl::get_parameter_str(ctx, webgl::GL_UNMASKED_RENDERER_WEBGL, str_out), "unmasked renderer");
 
         sub.assert_eq(webgl::get_parameter_i32(ctx, webgl::GL_MAX_VERTEX_ATTRIBS), 16, "MAX_VERTEX_ATTRIBS");

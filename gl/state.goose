@@ -72,6 +72,15 @@ enum WebGlActiveBackend {
     SoftwareNull,
 }
 
+enum WebGlAnglePlatform {
+    Auto,
+    D3D11,
+    Vulkan,
+    Metal,
+    OpenGL,
+    SwiftShader,
+}
+
 struct VertexAttribState {
     enabled:    bool = false,
     buffer:     u32  = 0,
@@ -117,6 +126,7 @@ struct TextureSlot {
     max_lod:          f32     = 1000.0,
     compare_mode:     u32     = GL_NONE,
     compare_func:     u32     = GL_LEQUAL,
+    max_anisotropy:   f32     = 1.0,
     immutable:        bool    = false,
     levels:           u32     = 0,
     has_mipmaps:      bool    = false,
@@ -205,18 +215,19 @@ struct RboSlot {
 }
 
 struct SamplerSlot {
-    alive:        bool = false,
-    generation:   u32  = 1,
-    native_id:    u32  = 0,
-    min_filter:   u32  = GL_NEAREST_MIPMAP_LINEAR,
-    mag_filter:   u32  = GL_LINEAR,
-    wrap_s:       u32  = GL_REPEAT,
-    wrap_t:       u32  = GL_REPEAT,
-    wrap_r:       u32  = GL_REPEAT,
-    min_lod:      f32  = -1000.0,
-    max_lod:      f32  = 1000.0,
-    compare_mode: u32  = GL_NONE,
-    compare_func: u32  = GL_LEQUAL,
+    alive:          bool = false,
+    generation:     u32  = 1,
+    native_id:      u32  = 0,
+    min_filter:     u32  = GL_NEAREST_MIPMAP_LINEAR,
+    mag_filter:     u32  = GL_LINEAR,
+    wrap_s:         u32  = GL_REPEAT,
+    wrap_t:         u32  = GL_REPEAT,
+    wrap_r:         u32  = GL_REPEAT,
+    min_lod:        f32  = -1000.0,
+    max_lod:        f32  = 1000.0,
+    compare_mode:   u32  = GL_NONE,
+    compare_func:   u32  = GL_LEQUAL,
+    max_anisotropy: f32  = 1.0,
 }
 
 struct QuerySlot {
@@ -227,6 +238,7 @@ struct QuerySlot {
     active:     bool = false,
     available:  bool = false,
     result:     u32  = 0,
+    result_u64: u64  = 0,
 }
 
 struct SyncSlot {
@@ -251,18 +263,31 @@ struct TransformFeedbackSlot {
 }
 
 root struct WebGlContext {
-    initialized:       bool                   = false,
-    context_lost:      bool                   = false,
-    native_handle:     u32                    = 0,
-    requested_backend: WebGlBackend           = WebGlBackend.AutoAngle,
-    active_backend:    WebGlActiveBackend     = WebGlActiveBackend.None,
-    limits:            WebGlLimits            = WebGlLimits { .. },
-    attrs:             WebGlContextAttributes = WebGlContextAttributes { .. },
-    width:             u32                    = 0,
-    height:            u32                    = 0,
-    vram_bytes:        u64                    = 0,
-    framebuffer_bytes: u64                    = 0,
-    last_error:        u32                    = GL_NO_ERROR,
+    initialized:                bool                   = false,
+    context_lost:               bool                   = false,
+    context_lost_error_pending: bool                   = false,
+    native_handle:              u32                    = 0,
+    requested_backend:          WebGlBackend           = WebGlBackend.AutoAngle,
+    requested_platform:         WebGlAnglePlatform     = WebGlAnglePlatform.Auto,
+    active_backend:             WebGlActiveBackend     = WebGlActiveBackend.None,
+    saved_lib_dir:              u8[>..]                = [],
+    limits:                     WebGlLimits            = WebGlLimits { .. },
+    attrs:                      WebGlContextAttributes = WebGlContextAttributes { .. },
+    width:                      u32                    = 0,
+    height:                     u32                    = 0,
+    vram_bytes:                 u64                    = 0,
+    framebuffer_bytes:          u64                    = 0,
+    last_error:                 u32                    = GL_NO_ERROR,
+
+    ext_anisotropic:             bool = false,
+    ext_debug_renderer_info:     bool = false,
+    ext_lose_context:            bool = false,
+    ext_parallel_shader_compile: bool = false,
+    ext_multi_draw:              bool = false,
+    ext_disjoint_timer_query:    bool = false,
+    ext_color_buffer_float:      bool = false,
+    ext_color_buffer_half_float: bool = false,
+    ext_texture_float_linear:    bool = false,
 
     live_buffers:  u32 = 0,
     live_textures: u32 = 0,
@@ -403,6 +428,7 @@ root struct WebGlContext {
     active_query_any_samples:              u32 = 0,
     active_query_any_samples_conservative: u32 = 0,
     active_query_tf_primitives:            u32 = 0,
+    active_query_time_elapsed:             u32 = 0,
 
     default_vao_enabled_attribs: u32                   = 0,
     default_vao_attribs:         VertexAttribState[16] = [VertexAttribState { .. }; 16],
@@ -481,9 +507,24 @@ fn vram_apply_replace(ctx: WebGlContext&, old_bytes: u64, new_bytes: u64) {
     ctx.vram_bytes = base + new_bytes;
 }
 
+fn context_ready(ctx: WebGlContext&) -> bool {
+    return ctx.initialized && !ctx.context_lost;
+}
+
 fn is_webgl2_context(ctx: WebGlContext&) -> bool {
     return ctx.active_backend == WebGlActiveBackend.AngleGles3 ||
         ctx.active_backend == WebGlActiveBackend.SoftwareNull;
+}
+
+fn webgl_angle_platform_name(p: WebGlAnglePlatform) -> const u8[:] {
+    match p {
+        Auto => { return "Auto"; },
+        D3D11 => { return "D3D11"; },
+        Vulkan => { return "Vulkan"; },
+        Metal => { return "Metal"; },
+        OpenGL => { return "OpenGL"; },
+        SwiftShader => { return "SwiftShader"; },
+    }
 }
 
 fn webgl_error_name(err: WebGlError) -> const u8[:] {

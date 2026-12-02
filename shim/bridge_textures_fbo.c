@@ -254,6 +254,128 @@ static void tf_sw_upload_rgba_subrect(
     }
 }
 
+static void tf_sw_copy_unpacked_rgba_slice0(
+    const BridgeCtx *c,
+    uint8_t         *dst_rgba,
+    uint32_t         dst_w,
+    int32_t          xoffset,
+    int32_t          yoffset,
+    int32_t          width,
+    int32_t          height,
+    const uint8_t   *src,
+    size_t           src_len,
+    int              src_tight
+) {
+    if (!dst_rgba || !src || width <= 0 || height <= 0 || xoffset < 0 || yoffset < 0) {
+        return;
+    }
+    uint64_t row_raw = (uint64_t)(uint32_t)width * 4u;
+    uint64_t row_stride = row_raw;
+    uint64_t base_off = 0u;
+    if (!src_tight) {
+        uint64_t align = (c->unpack_alignment == 1 || c->unpack_alignment == 2 ||
+                          c->unpack_alignment == 4 || c->unpack_alignment == 8)
+            ? (uint64_t)(uint32_t)c->unpack_alignment : 4u;
+        uint64_t row_pixels = (c->unpack_row_length > 0)
+            ? (uint64_t)(uint32_t)c->unpack_row_length : (uint64_t)(uint32_t)width;
+        uint64_t img_height = (c->unpack_image_height > 0)
+            ? (uint64_t)(uint32_t)c->unpack_image_height : (uint64_t)(uint32_t)height;
+        uint64_t skip_px = (c->unpack_skip_pixels > 0) ? (uint64_t)(uint32_t)c->unpack_skip_pixels : 0u;
+        uint64_t skip_rows = (c->unpack_skip_rows > 0) ? (uint64_t)(uint32_t)c->unpack_skip_rows : 0u;
+        uint64_t skip_imgs = (c->unpack_skip_images > 0) ? (uint64_t)(uint32_t)c->unpack_skip_images : 0u;
+        if (row_pixels > (uint64_t)src_len / 4u) {
+            return;
+        }
+        uint64_t row_unaligned = row_pixels * 4u;
+        if (row_unaligned > UINT64_MAX - align) {
+            return;
+        }
+        row_stride = ((row_unaligned + align - 1u) / align) * align;
+        if (row_stride == 0 || img_height > UINT64_MAX / row_stride) {
+            return;
+        }
+        uint64_t slice_stride = img_height * row_stride;
+        if (skip_rows > (uint64_t)src_len / row_stride || skip_px > (uint64_t)src_len / 4u ||
+            (skip_imgs > 0 && (slice_stride == 0 || skip_imgs > (uint64_t)src_len / slice_stride))) {
+            return;
+        }
+        uint64_t skip_imgs_bytes = skip_imgs * slice_stride;
+        uint64_t skip_rows_bytes = skip_rows * row_stride;
+        uint64_t skip_px_bytes = skip_px * 4u;
+        if (skip_imgs_bytes > (uint64_t)src_len ||
+            skip_rows_bytes > (uint64_t)src_len - skip_imgs_bytes ||
+            skip_px_bytes > (uint64_t)src_len - skip_imgs_bytes - skip_rows_bytes) {
+            return;
+        }
+        base_off = skip_imgs_bytes + skip_rows_bytes + skip_px_bytes;
+    }
+    uint64_t rem = (uint64_t)src_len - base_off;
+    if (height > 1 && (uint64_t)(uint32_t)(height - 1) > rem / row_stride) {
+        return;
+    }
+    uint64_t last_y_off = (uint64_t)(uint32_t)(height - 1) * row_stride;
+    if (last_y_off > rem || row_raw > rem - last_y_off) {
+        return;
+    }
+    for (int32_t row = 0; row < height; row++) {
+        size_t dst_off = ((size_t)(yoffset + row) * (size_t)dst_w + (size_t)xoffset) * 4u;
+        size_t src_off = (size_t)(base_off + (uint64_t)(uint32_t)row * row_stride);
+        memcpy(dst_rgba + dst_off, src + src_off, (size_t)row_raw);
+    }
+}
+
+static void tf_force_opaque_pack_rgba(
+    const BridgeCtx *c,
+    int32_t          width,
+    int32_t          height,
+    uint8_t         *dst,
+    size_t           dst_len
+) {
+    if (!c || !dst || width <= 0 || height <= 0) {
+        return;
+    }
+    uint64_t align = (c->pack_alignment > 0) ? (uint64_t)(uint32_t)c->pack_alignment : 4u;
+    uint64_t row_pixels = (c->pack_row_length > 0)
+        ? (uint64_t)(uint32_t)c->pack_row_length : (uint64_t)(uint32_t)width;
+    uint64_t row_raw = (uint64_t)(uint32_t)width * 4u;
+    if (row_pixels > (uint64_t)dst_len / 4u) {
+        return;
+    }
+    uint64_t row_unaligned = row_pixels * 4u;
+    if (row_unaligned > UINT64_MAX - align) {
+        return;
+    }
+    uint64_t row_stride = ((row_unaligned + align - 1u) / align) * align;
+    if (row_stride == 0) {
+        return;
+    }
+    uint64_t skip_rows = (c->pack_skip_rows > 0) ? (uint64_t)(uint32_t)c->pack_skip_rows : 0u;
+    uint64_t skip_px = (c->pack_skip_pixels > 0) ? (uint64_t)(uint32_t)c->pack_skip_pixels : 0u;
+    if (skip_rows > (uint64_t)dst_len / row_stride || skip_px > (uint64_t)dst_len / 4u) {
+        return;
+    }
+    uint64_t skip_rows_bytes = skip_rows * row_stride;
+    uint64_t skip_px_bytes = skip_px * 4u;
+    if (skip_rows_bytes > (uint64_t)dst_len || skip_px_bytes > (uint64_t)dst_len - skip_rows_bytes) {
+        return;
+    }
+    uint64_t start_off = skip_rows_bytes + skip_px_bytes;
+    uint64_t rem = (uint64_t)dst_len - start_off;
+    if (height > 1 && (uint64_t)(uint32_t)(height - 1) > rem / row_stride) {
+        return;
+    }
+    uint64_t last_y_off = (uint64_t)(uint32_t)(height - 1) * row_stride;
+    if (last_y_off > rem || row_raw > rem - last_y_off) {
+        return;
+    }
+    for (int32_t row = 0; row < height; row++) {
+        uint8_t *dst_row = dst + (size_t)(start_off + (uint64_t)(uint32_t)row * row_stride);
+        for (int32_t col = 0; col < width; col++) {
+            dst_row[(size_t)col * 4u + 3u] = 255u;
+        }
+    }
+}
+
 static uint32_t tf_translate_default_fbo_inval_att(uint32_t att) {
     if (att == TF_GL_COLOR) { return WEBGL_GL_COLOR_ATTACHMENT0; }
     if (att == TF_GL_DEPTH) { return WEBGL_GL_DEPTH_ATTACHMENT; }
@@ -289,6 +411,7 @@ void webgl_bridge_tex_parameterf(uint32_t handle, uint32_t target, uint32_t pnam
     else if (pname == WEBGL_GL_TEXTURE_MAX_LEVEL) { t->max_level = (int32_t)param; }
     else if (pname == WEBGL_GL_TEXTURE_COMPARE_MODE) { t->compare_mode = (int32_t)param; }
     else if (pname == WEBGL_GL_TEXTURE_COMPARE_FUNC) { t->compare_func = (int32_t)param; }
+    else if (pname == WEBGL_GL_TEXTURE_MAX_ANISOTROPY_EXT) { t->max_anisotropy = param; }
 }
 
 void webgl_bridge_copy_tex_image_2d(
@@ -307,6 +430,9 @@ void webgl_bridge_copy_tex_image_2d(
         return;
     }
     if (webgl_internal_is_angle_ctx(c)) {
+        if (c->bound_read_fbo == 0) {
+            webgl_internal_resolve_default_fbo(c);
+        }
         c->gl.glCopyTexImage2D(target, level, internal_format, x, y, width, height, border);
         return;
     }
@@ -339,6 +465,9 @@ void webgl_bridge_copy_tex_sub_image_2d(
         return;
     }
     if (webgl_internal_is_angle_ctx(c)) {
+        if (c->bound_read_fbo == 0) {
+            webgl_internal_resolve_default_fbo(c);
+        }
         c->gl.glCopyTexSubImage2D(target, level, xoffset, yoffset, x, y, width, height);
         return;
     }
@@ -367,6 +496,9 @@ void webgl_bridge_copy_tex_sub_image_3d(
     }
     if (webgl_internal_is_angle_ctx(c)) {
         if (c->gl.glCopyTexSubImage3D) {
+            if (c->bound_read_fbo == 0) {
+                webgl_internal_resolve_default_fbo(c);
+            }
             c->gl.glCopyTexSubImage3D(target, level, xoffset, yoffset, zoffset, x, y, width, height);
         }
         return;
@@ -631,22 +763,42 @@ void webgl_bridge_tex_image_3d(
     if (!c || !webgl_internal_bytes_ro_valid(pixels)) {
         return;
     }
+    int allocated = 0;
+    uint8_t *transformed = NULL;
+    if (pixels.len > 0 && width > 0 && height > 0 && depth > 0 && c->bound_pixel_unpack_buf == 0) {
+        transformed = webgl_internal_prepare_unpack_pixels_ex(
+            c, (uint32_t)width, (uint32_t)height, (uint32_t)depth, format, pixel_type,
+            pixels.data, (size_t)pixels.len, 1, &allocated
+        );
+    }
+    const uint8_t *src_ptr = transformed ? transformed : pixels.data;
+
     if (webgl_internal_is_angle_ctx(c)) {
         if (!c->gl.glTexImage3D) {
+            if (allocated) { free(transformed); }
             return;
         }
         if (pixels.len > 0 || width <= 0 || height <= 0 || depth <= 0 || c->bound_pixel_unpack_buf != 0) {
-            const void *ptr = pixels.len > 0 ? (const void *)pixels.data : NULL;
+            const void *ptr = pixels.len > 0 ? (const void *)src_ptr : NULL;
+            if (transformed) {
+                webgl_internal_push_tight_unpack(c, 1);
+            }
             c->gl.glTexImage3D(
                 target, level, (WebGlInt)internal_format, width, height, depth, border, format, pixel_type, ptr
             );
+            if (transformed) {
+                webgl_internal_pop_tight_unpack(c, 1);
+            }
+            if (allocated) { free(transformed); }
             return;
         }
         tf_angle_tex_image_3d_zero(c, target, level, internal_format, width, height, depth, border, format, pixel_type);
+        if (allocated) { free(transformed); }
         return;
     }
     SwTexture *t = webgl_internal_sw_bound_texture(c, target);
     if (!t || level != 0 || width < 0 || height < 0 || depth < 0) {
+        if (allocated) { free(transformed); }
         return;
     }
     t->width = (uint32_t)width;
@@ -659,10 +811,14 @@ void webgl_bridge_tex_image_3d(
     if (format == WEBGL_GL_RGBA && pixel_type == WEBGL_GL_UNSIGNED_BYTE &&
         width > 0 && height > 0 && depth > 0) {
         tf_sw_alloc_rgba(t, (uint32_t)width, (uint32_t)height);
-        if (t->rgba && pixels.len > 0 && (size_t)pixels.len >= t->rgba_bytes) {
-            memcpy(t->rgba, pixels.data, t->rgba_bytes);
+        if (t->rgba && pixels.len > 0 && src_ptr) {
+            size_t avail_len = transformed ? t->rgba_bytes : (size_t)pixels.len;
+            tf_sw_copy_unpacked_rgba_slice0(
+                c, t->rgba, t->width, 0, 0, width, height, src_ptr, avail_len, transformed ? 1 : 0
+            );
         }
     }
+    if (allocated) { free(transformed); }
 }
 
 void webgl_bridge_tex_sub_image_3d(
@@ -683,21 +839,49 @@ void webgl_bridge_tex_sub_image_3d(
     if (!c || !webgl_internal_bytes_ro_valid(pixels) || pixels.len == 0) {
         return;
     }
+    int allocated = 0;
+    uint8_t *transformed = NULL;
+    if (width > 0 && height > 0 && depth > 0 && c->bound_pixel_unpack_buf == 0) {
+        transformed = webgl_internal_prepare_unpack_pixels_ex(
+            c, (uint32_t)width, (uint32_t)height, (uint32_t)depth, format, pixel_type,
+            pixels.data, (size_t)pixels.len, 1, &allocated
+        );
+    }
+    const uint8_t *src_ptr = transformed ? transformed : pixels.data;
+
     if (webgl_internal_is_angle_ctx(c)) {
         if (c->gl.glTexSubImage3D) {
+            if (transformed) {
+                webgl_internal_push_tight_unpack(c, 1);
+            }
             c->gl.glTexSubImage3D(
                 target, level, xoffset, yoffset, zoffset, width, height, depth,
-                format, pixel_type, pixels.data
+                format, pixel_type, src_ptr
             );
+            if (transformed) {
+                webgl_internal_pop_tight_unpack(c, 1);
+            }
         }
+        if (allocated) { free(transformed); }
         return;
     }
     SwTexture *t = webgl_internal_sw_bound_texture(c, target);
     if (!t || !t->rgba || level != 0 || zoffset != 0 || depth <= 0 ||
         format != WEBGL_GL_RGBA || pixel_type != WEBGL_GL_UNSIGNED_BYTE) {
+        if (allocated) { free(transformed); }
         return;
     }
-    tf_sw_upload_rgba_subrect(t, xoffset, yoffset, width, height, pixels.data, (size_t)pixels.len);
+    if (xoffset >= 0 && yoffset >= 0 && width > 0 && height > 0 &&
+        (uint64_t)xoffset + (uint64_t)width <= (uint64_t)t->width &&
+        (uint64_t)yoffset + (uint64_t)height <= (uint64_t)t->height) {
+        size_t avail_len = transformed
+            ? ((size_t)(uint32_t)width * (size_t)(uint32_t)height * 4u)
+            : (size_t)pixels.len;
+        tf_sw_copy_unpacked_rgba_slice0(
+            c, t->rgba, t->width, xoffset, yoffset, width, height, src_ptr, avail_len, transformed ? 1 : 0
+        );
+    }
+    if (allocated) { free(transformed); }
 }
 
 // ---- PBO-offset texture uploads (WebGL 2.0) --------------------------------
@@ -1008,7 +1192,9 @@ void webgl_bridge_sampler_parameteri(uint32_t handle, uint32_t id, uint32_t pnam
         return;
     }
     if (webgl_internal_is_angle_ctx(c)) {
-        if (c->gl.glSamplerParameteri) {
+        if (pname == WEBGL_GL_TEXTURE_MAX_ANISOTROPY_EXT && c->gl.glSamplerParameterf) {
+            c->gl.glSamplerParameterf(id, pname, (float)param);
+        } else if (c->gl.glSamplerParameteri) {
             c->gl.glSamplerParameteri(id, pname, param);
         }
         return;
@@ -1026,6 +1212,7 @@ void webgl_bridge_sampler_parameteri(uint32_t handle, uint32_t id, uint32_t pnam
     else if (pname == WEBGL_GL_TEXTURE_MAX_LOD) { s->max_lod = (float)param; }
     else if (pname == WEBGL_GL_TEXTURE_COMPARE_MODE) { s->compare_mode = param; }
     else if (pname == WEBGL_GL_TEXTURE_COMPARE_FUNC) { s->compare_func = param; }
+    else if (pname == WEBGL_GL_TEXTURE_MAX_ANISOTROPY_EXT) { s->max_anisotropy = (float)param; }
 }
 
 void webgl_bridge_sampler_parameterf(uint32_t handle, uint32_t id, uint32_t pname, float param) {
@@ -1052,6 +1239,7 @@ void webgl_bridge_sampler_parameterf(uint32_t handle, uint32_t id, uint32_t pnam
     else if (pname == WEBGL_GL_TEXTURE_WRAP_R) { s->wrap_r = (int32_t)param; }
     else if (pname == WEBGL_GL_TEXTURE_COMPARE_MODE) { s->compare_mode = (int32_t)param; }
     else if (pname == WEBGL_GL_TEXTURE_COMPARE_FUNC) { s->compare_func = (int32_t)param; }
+    else if (pname == WEBGL_GL_TEXTURE_MAX_ANISOTROPY_EXT) { s->max_anisotropy = param; }
 }
 
 int32_t webgl_bridge_get_sampler_parameter_i32(uint32_t handle, uint32_t id, uint32_t pname) {
@@ -1060,6 +1248,11 @@ int32_t webgl_bridge_get_sampler_parameter_i32(uint32_t handle, uint32_t id, uin
         return 0;
     }
     if (webgl_internal_is_angle_ctx(c)) {
+        if (pname == WEBGL_GL_TEXTURE_MAX_ANISOTROPY_EXT && c->gl.glGetSamplerParameterfv) {
+            WebGlFloat fout = 1.0f;
+            c->gl.glGetSamplerParameterfv(id, pname, &fout);
+            return (int32_t)fout;
+        }
         if (!c->gl.glGetSamplerParameteriv) {
             return 0;
         }
@@ -1080,6 +1273,7 @@ int32_t webgl_bridge_get_sampler_parameter_i32(uint32_t handle, uint32_t id, uin
     if (pname == WEBGL_GL_TEXTURE_MAX_LOD) { return (int32_t)s->max_lod; }
     if (pname == WEBGL_GL_TEXTURE_COMPARE_MODE) { return s->compare_mode; }
     if (pname == WEBGL_GL_TEXTURE_COMPARE_FUNC) { return s->compare_func; }
+    if (pname == WEBGL_GL_TEXTURE_MAX_ANISOTROPY_EXT) { return (int32_t)s->max_anisotropy; }
     return 0;
 }
 
@@ -1109,6 +1303,7 @@ float webgl_bridge_get_sampler_parameter_f32(uint32_t handle, uint32_t id, uint3
     if (pname == WEBGL_GL_TEXTURE_WRAP_R) { return (float)s->wrap_r; }
     if (pname == WEBGL_GL_TEXTURE_COMPARE_MODE) { return (float)s->compare_mode; }
     if (pname == WEBGL_GL_TEXTURE_COMPARE_FUNC) { return (float)s->compare_func; }
+    if (pname == WEBGL_GL_TEXTURE_MAX_ANISOTROPY_EXT) { return s->max_anisotropy; }
     return 0.0f;
 }
 
@@ -1397,6 +1592,9 @@ void webgl_bridge_blit_framebuffer(
     }
     if (webgl_internal_is_angle_ctx(c)) {
         if (c->gl.glBlitFramebuffer) {
+            if (c->bound_read_fbo == 0) {
+                webgl_internal_resolve_default_fbo(c);
+            }
             c->gl.glBlitFramebuffer(
                 src_x0, src_y0, src_x1, src_y1, dst_x0, dst_y0, dst_x1, dst_y1, mask, filter
             );
@@ -1687,15 +1885,26 @@ static void tf_sw_pack_read_pixels(
         return;
     }
 
+    int force_opaque = (c->bound_read_fbo == 0 && (c->attr_flags & WEBGL_ATTR_ALPHA) == 0);
     for (int32_t row = 0; row < height; row++) {
         uint8_t *dst_row = dst + (size_t)start_off + (size_t)row * row_stride;
         if (!src_rgba) {
             memset(dst_row, 0, row_raw);
+            if (force_opaque && format == WEBGL_GL_RGBA && pixel_type == WEBGL_GL_UNSIGNED_BYTE) {
+                for (int32_t col = 0; col < width; col++) {
+                    dst_row[(size_t)col * 4u + 3u] = 255u;
+                }
+            }
             continue;
         }
         const uint8_t *src_row = src_rgba + ((size_t)(y + row) * (size_t)src_w + (size_t)x) * 4u;
         if (format == WEBGL_GL_RGBA && pixel_type == WEBGL_GL_UNSIGNED_BYTE) {
             memcpy(dst_row, src_row, row_raw);
+            if (force_opaque) {
+                for (int32_t col = 0; col < width; col++) {
+                    dst_row[(size_t)col * 4u + 3u] = 255u;
+                }
+            }
         } else if (format == WEBGL_GL_RGB && pixel_type == WEBGL_GL_UNSIGNED_BYTE) {
             for (int32_t col = 0; col < width; col++) {
                 dst_row[(size_t)col * 3u + 0] = src_row[(size_t)col * 4u + 0];
@@ -1713,7 +1922,7 @@ static void tf_sw_pack_read_pixels(
             }
         } else if (format == WEBGL_GL_ALPHA && pixel_type == WEBGL_GL_UNSIGNED_BYTE) {
             for (int32_t col = 0; col < width; col++) {
-                dst_row[(size_t)col] = src_row[(size_t)col * 4u + 3];
+                dst_row[(size_t)col] = force_opaque ? 255u : src_row[(size_t)col * 4u + 3];
             }
         } else {
             memset(dst_row, 0, row_raw);
@@ -1735,9 +1944,16 @@ void webgl_bridge_read_pixels(
     if (!c || !webgl_internal_bytes_rw_valid(dst) || width <= 0 || height <= 0) {
         return;
     }
+    int force_opaque = (c->bound_read_fbo == 0 && (c->attr_flags & WEBGL_ATTR_ALPHA) == 0);
     if (webgl_internal_is_angle_ctx(c)) {
+        if (c->bound_read_fbo == 0) {
+            webgl_internal_resolve_default_fbo(c);
+        }
         c->gl.glFinish();
         c->gl.glReadPixels(x, y, width, height, format, pixel_type, dst.data);
+        if (force_opaque && format == WEBGL_GL_RGBA && pixel_type == WEBGL_GL_UNSIGNED_BYTE) {
+            tf_force_opaque_pack_rgba(c, width, height, dst.data, (size_t)dst.len);
+        }
         return;
     }
     tf_sw_pack_read_pixels(c, x, y, width, height, format, pixel_type, dst.data, (size_t)dst.len);
@@ -1758,6 +1974,9 @@ void webgl_bridge_read_pixels_pbo(
         return;
     }
     if (webgl_internal_is_angle_ctx(c)) {
+        if (c->bound_read_fbo == 0) {
+            webgl_internal_resolve_default_fbo(c);
+        }
         c->gl.glFinish();
         c->gl.glReadPixels(x, y, width, height, format, pixel_type, (void *)(uintptr_t)pbo_offset);
         return;

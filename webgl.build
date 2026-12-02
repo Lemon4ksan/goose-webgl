@@ -10,18 +10,21 @@ c_sources_windows = [
     "shim/bridge_pipeline_queries.c",
     "shim/bridge_textures_fbo.c",
     "shim/bridge_webgl2.c",
+    "shim/bridge_extensions.c",
 ];
 c_sources_linux = [
     "shim/angle_bridge.c",
     "shim/bridge_pipeline_queries.c",
     "shim/bridge_textures_fbo.c",
     "shim/bridge_webgl2.c",
+    "shim/bridge_extensions.c",
 ];
 c_sources_macos = [
     "shim/angle_bridge.c",
     "shim/bridge_pipeline_queries.c",
     "shim/bridge_textures_fbo.c",
     "shim/bridge_webgl2.c",
+    "shim/bridge_extensions.c",
 ];
 c_libs_linux = ["dl"];
 c_flags_cc = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-mstackrealign"];

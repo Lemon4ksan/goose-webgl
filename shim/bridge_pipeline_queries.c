@@ -91,6 +91,14 @@ void webgl_bridge_pixel_storei(uint32_t handle, uint32_t pname, int32_t param) {
     if (!c) {
         return;
     }
+    if (pname == WEBGL_GL_UNPACK_FLIP_Y_WEBGL) {
+        c->unpack_flip_y = param ? 1 : 0;
+        return;
+    }
+    if (pname == WEBGL_GL_UNPACK_PREMULTIPLY_ALPHA_WEBGL) {
+        c->unpack_premultiply_alpha = param ? 1 : 0;
+        return;
+    }
     if (pname == WEBGL_GL_PACK_ALIGNMENT) { c->pack_alignment = param; }
     else if (pname == WEBGL_GL_PACK_ROW_LENGTH) { c->pack_row_length = param; }
     else if (pname == WEBGL_GL_PACK_SKIP_PIXELS) { c->pack_skip_pixels = param; }
@@ -107,6 +115,25 @@ void webgl_bridge_pixel_storei(uint32_t handle, uint32_t pname, int32_t param) {
     }
 }
 
+extern int32_t is_extension_supported_native(uint32_t handle, WebGlBytesRo name);
+
+static size_t pq_append_ext_token(WebGlBytesRw dst, size_t pos, const char *tok) {
+    if (!tok || tok[0] == '\0') {
+        return pos;
+    }
+    size_t tlen = strlen(tok);
+    size_t cap = (size_t)dst.len;
+    size_t need = (pos > 0 ? 1u : 0u) + tlen;
+    if (pos + need > cap) {
+        return pos;
+    }
+    if (pos > 0) {
+        dst.data[pos++] = ' ';
+    }
+    memcpy(dst.data + pos, tok, tlen);
+    return pos + tlen;
+}
+
 int32_t webgl_bridge_get_supported_extensions(uint32_t handle, WebGlBytesRw dst) {
     BridgeCtx *c = webgl_internal_lookup_ctx(handle);
     if (!c || !webgl_internal_bytes_rw_valid(dst) || dst.len == 0) {
@@ -114,38 +141,58 @@ int32_t webgl_bridge_get_supported_extensions(uint32_t handle, WebGlBytesRw dst)
     }
     if (!webgl_internal_is_angle_ctx(c)) {
         static const char kSwExts[] =
-            "OES_element_index_uint OES_standard_derivatives OES_vertex_array_object "
-            "EXT_color_buffer_float WEBGL_debug_renderer_info";
+            "EXT_texture_filter_anisotropic WEBGL_debug_renderer_info WEBGL_lose_context "
+            "KHR_parallel_shader_compile WEBGL_multi_draw EXT_disjoint_timer_query_webgl2 "
+            "EXT_color_buffer_float EXT_color_buffer_half_float OES_texture_float_linear "
+            "OES_element_index_uint OES_standard_derivatives OES_vertex_array_object";
         return webgl_internal_copy_str_to_slice(kSwExts, dst);
+    }
+    static const char *const kWebGlExtNames[] = {
+        "EXT_texture_filter_anisotropic",
+        "WEBGL_debug_renderer_info",
+        "WEBGL_lose_context",
+        "KHR_parallel_shader_compile",
+        "WEBGL_multi_draw",
+        "EXT_disjoint_timer_query_webgl2",
+        "EXT_color_buffer_float",
+        "EXT_color_buffer_half_float",
+        "OES_texture_float_linear",
+        "OES_element_index_uint",
+        "OES_standard_derivatives",
+        "OES_vertex_array_object",
+    };
+    size_t pos = 0;
+    size_t n_webgl = sizeof(kWebGlExtNames) / sizeof(kWebGlExtNames[0]);
+    for (size_t i = 0; i < n_webgl; i++) {
+        WebGlBytesRo probe = {
+            (const uint8_t *)kWebGlExtNames[i],
+            (int64_t)strlen(kWebGlExtNames[i])
+        };
+        if (is_extension_supported_native(handle, probe) != 0) {
+            pos = pq_append_ext_token(dst, pos, kWebGlExtNames[i]);
+        }
     }
     if (c->backend_kind == WEBGL_ACTIVE_ANGLE_GLES3 && c->gl.glGetStringi) {
         WebGlInt count = 0;
         c->gl.glGetIntegerv(WEBGL_GL_NUM_EXTENSIONS, &count);
-        size_t pos = 0;
-        size_t cap = (size_t)dst.len;
         for (WebGlInt i = 0; i < count; i++) {
             const uint8_t *ext = c->gl.glGetStringi(WEBGL_GL_EXTENSIONS, (WebGlUint)i);
             if (!ext || ext[0] == '\0') {
                 continue;
             }
-            size_t elen = strlen((const char *)ext);
-            size_t need = (pos > 0 ? 1u : 0u) + elen;
-            if (pos + need > cap) {
+            size_t next_pos = pq_append_ext_token(dst, pos, (const char *)ext);
+            if (next_pos == pos) {
                 break;
             }
-            if (pos > 0) {
-                dst.data[pos++] = ' ';
-            }
-            memcpy(dst.data + pos, ext, elen);
-            pos += elen;
+            pos = next_pos;
         }
         return (int32_t)pos;
     }
     const uint8_t *s = c->gl.glGetString(WEBGL_GL_EXTENSIONS);
-    if (!s) {
-        return 0;
+    if (s && s[0] != '\0') {
+        pos = pq_append_ext_token(dst, pos, (const char *)s);
     }
-    return webgl_internal_copy_str_to_slice((const char *)s, dst);
+    return (int32_t)pos;
 }
 
 // ---- Masks / Blend / Stencil / Raster State --------------------------------
@@ -700,6 +747,14 @@ int32_t webgl_bridge_get_integerv(uint32_t handle, uint32_t pname, WebGlIntsRw d
         c->gl.glGetIntegerv(pname, dst.data);
         return 1;
     }
+    if (pname == WEBGL_GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT) {
+        dst.data[0] = 16;
+        return 1;
+    }
+    if (pname == WEBGL_GL_GPU_DISJOINT_EXT) {
+        dst.data[0] = 0;
+        return 1;
+    }
     return 0;
 }
 
@@ -736,6 +791,10 @@ int32_t webgl_bridge_get_floatv(uint32_t handle, uint32_t pname, WebGlFloatsRw d
     }
     if (pname == PQ_GL_MAX_TEXTURE_LOD_BIAS) {
         dst.data[0] = 2.0f;
+        return 1;
+    }
+    if (pname == WEBGL_GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT) {
+        dst.data[0] = 16.0f;
         return 1;
     }
     return 0;
@@ -808,6 +867,9 @@ int32_t webgl_bridge_get_shader_iv(uint32_t handle, uint32_t shader_id, uint32_t
     if (pname == WEBGL_GL_INFO_LOG_LENGTH) {
         size_t len = strlen(sh->info_log);
         return len > 0 ? (int32_t)(len + 1u) : 0;
+    }
+    if (pname == WEBGL_GL_COMPLETION_STATUS_KHR) {
+        return 1;
     }
     return 0;
 }
@@ -901,6 +963,9 @@ int32_t webgl_bridge_get_program_iv(uint32_t handle, uint32_t prog_id, uint32_t 
     if (pname == WEBGL_GL_INFO_LOG_LENGTH) {
         size_t len = strlen(pr->info_log);
         return len > 0 ? (int32_t)(len + 1u) : 0;
+    }
+    if (pname == WEBGL_GL_COMPLETION_STATUS_KHR) {
+        return 1;
     }
     if (!pr->link_ok) {
         return 0;
