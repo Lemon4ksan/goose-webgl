@@ -6,6 +6,10 @@
 
 #include "angle_bridge_internal.h"
 
+// Quirk(global_ctx_table): g_ctxs and g_ctx_gen have no mutex protection,
+// while g_current_angle_handle is thread-local; context lifecycle calls must
+// stay serialized or externally synchronized per process.
+// Cost: concurrent create/destroy calls race on slot allocation and reuse.
 static BridgeCtx g_ctxs[WEBGL_MAX_CONTEXTS];
 static uint32_t  g_ctx_gen[WEBGL_MAX_CONTEXTS];
 
@@ -744,6 +748,9 @@ static BridgeCtx *lookup_ctx_raw(uint32_t handle) {
     return c;
 }
 
+// Defense(egl_current_cache): verifies active slot and generation before
+// skipping redundant eglMakeCurrent calls via thread-local handle tracking.
+// Cost: stale or wrong-context EGL bindings route GL calls to another surface.
 BridgeCtx *webgl_internal_lookup_ctx(uint32_t handle) {
     BridgeCtx *c = lookup_ctx_raw(handle);
     if (!c) {
@@ -2555,6 +2562,10 @@ void webgl_bridge_buffer_sub_data(uint32_t handle, uint32_t target, uint64_t off
     }
 }
 
+// Defense(ebo_shadow_bounds): checks element alignment and req <= byte_len -
+// offset against the CPU shadow EBO before scanning vertex indices and skips
+// fixed primitive-restart sentinels (0xFF/0xFFFF/0xFFFFFFFF).
+// Cost: unvalidated indexed draws read out-of-bounds VBO memory on GPU drivers.
 int32_t webgl_bridge_ebo_max_index(
     uint32_t  handle,
     uint32_t  native_ebo_id,

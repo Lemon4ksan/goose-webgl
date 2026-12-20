@@ -38,6 +38,10 @@ static uint8_t tf_clamp_u32_u8(uint32_t v) {
     return (v >= 255u) ? 255u : (uint8_t)v;
 }
 
+// Invariant(sw_read_fb_resolve): validates bound_read_fbo, attachment index
+// COLOR_ATTACHMENT0..15, and backing texture or RBO lookup before returning
+// a raw SoftwareNull RGBA pointer and dimensions.
+// Cost: out-of-range attachments or missing slots yield null/OOB reads.
 static int tf_resolve_read_rgba(
     BridgeCtx      *c,
     const uint8_t **out_rgba,
@@ -227,6 +231,9 @@ static void tf_sw_clear_drawbuffer_rgba(
     }
 }
 
+// Defense(sw_subrect_bounds): widens xoff/yoff/width/height to uint64_t and
+// verifies destination rect and packed src_len before memcpy into texture RGBA.
+// Cost: negative offsets or 32-bit sum wrap overwrite adjacent heap memory.
 static void tf_sw_upload_rgba_subrect(
     SwTexture     *t,
     int32_t        xoff,

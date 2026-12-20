@@ -36,6 +36,14 @@ fmt-check:
 license-check:
     python tools/licensing.py --check
 
+# Regenerate docs/internals.md from source logbook annotations
+logbook:
+    python tools/logbook.py
+
+# Validate logbook annotations and verify docs/internals.md is up to date
+logbook-check:
+    python tools/logbook.py --check
+
 # Build and run the standalone offscreen WebGL 2.0 triangle example
 [unix]
 example:
@@ -52,15 +60,15 @@ example:
 # Compile all C11 bridge shims with strict warning flags
 [unix]
 shims:
+    tmp_dir="${SHIM_TMPDIR:-$(mktemp -d)}"; \
+    if [ -z "${SHIM_TMPDIR:-}" ]; then trap 'rm -rf "$tmp_dir"' EXIT; fi; \
     for f in shim/angle_bridge.c shim/bridge_pipeline_queries.c shim/bridge_textures_fbo.c shim/bridge_webgl2.c shim/bridge_extensions.c; do \
-        gcc -std=c11 -O2 -Wall -Wextra -Werror -c "$f" -o /tmp/goose_webgl_shim.o; \
+        gcc -std=c11 -O2 -Wall -Wextra -Werror -c "$f" -o "$tmp_dir/$(basename "$f" .c).o"; \
     done
-    rm -f /tmp/goose_webgl_shim.o
 
 [windows]
 shims:
-    foreach ($f in @('shim/angle_bridge.c','shim/bridge_pipeline_queries.c','shim/bridge_textures_fbo.c','shim/bridge_webgl2.c','shim/bridge_extensions.c')) { gcc -std=c11 -O2 -Wall -Wextra -Werror -c $f -o "$env:TEMP\goose_webgl_shim.o"; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }
-    Remove-Item -Force -ErrorAction SilentlyContinue "$env:TEMP\goose_webgl_shim.o"
+    $tmpDir = if ($env:SHIM_TMPDIR) { $env:SHIM_TMPDIR } else { Join-Path ([System.IO.Path]::GetTempPath()) ("goose_webgl_shim_" + [guid]::NewGuid().ToString("N")) }; New-Item -ItemType Directory -Force $tmpDir | Out-Null; try { foreach ($f in @('shim/angle_bridge.c','shim/bridge_pipeline_queries.c','shim/bridge_textures_fbo.c','shim/bridge_webgl2.c','shim/bridge_extensions.c')) { gcc -std=c11 -O2 -Wall -Wextra -Werror -c $f -o (Join-Path $tmpDir 'shim.o'); if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } } } finally { if (-not $env:SHIM_TMPDIR) { Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $tmpDir } }
 
 # Build and run the webglreport-style WebGL 1.0/2.0 capability stand
 [unix]
