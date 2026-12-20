@@ -19,6 +19,7 @@
 //     --filter <str>    Filter test paths by substring (also searches full CTS tree)
 //     --verbose, -v     Print failure details for failing tests
 //     --software        Use SoftwareNull backend instead of live ANGLE
+//     --fail-on-skip    Exit non-zero if any sub-check or test file is skipped
 //     --timeout <ms>    Per-test async drain timeout (default: 300000)
 
 import fs from 'node:fs';
@@ -3012,6 +3013,7 @@ function parseCli(argv) {
     filter: '',
     verbose: false,
     software: false,
+    failOnSkip: false,
     timeout: 300000,
   };
   for (let i = 0; i < argv.length; i++) {
@@ -3021,6 +3023,7 @@ function parseCli(argv) {
     else if (a === '--all') opts.all = true;
     else if (a === '--verbose' || a === '-v') opts.verbose = true;
     else if (a === '--software') opts.software = true;
+    else if (a === '--fail-on-skip') opts.failOnSkip = true;
     else if (a === '--filter' && i + 1 < argv.length) opts.filter = argv[++i];
     else if (a === '--timeout' && i + 1 < argv.length) opts.timeout = Number(argv[++i]) || 300000;
     else if (!a.startsWith('-')) opts.filter = a;
@@ -3085,7 +3088,10 @@ async function main() {
   const results = [];
   let totalPassChecks = 0;
   let totalFailChecks = 0;
+  let totalSkipChecks = 0;
   let filesPassed = 0;
+  let filesSkipped = 0;
+  let filesWithSkips = 0;
   let filesFailed = 0;
   const suiteStart = performance.now();
 
@@ -3095,11 +3101,16 @@ async function main() {
     results.push(res);
     totalPassChecks += res.pass;
     totalFailChecks += res.fail;
-    if (res.ok) filesPassed++;
-    else filesFailed++;
+    totalSkipChecks += res.skip;
+    const allSkipped = res.fail === 0 && res.pass === 0 && res.skip > 0;
+    if (res.skip > 0) filesWithSkips++;
+    if (!res.ok) filesFailed++;
+    else if (allSkipped) filesSkipped++;
+    else filesPassed++;
 
-    const tag = res.ok ? 'PASS' : 'FAIL';
-    const counts = `PASS ${String(res.pass).padStart(4)} / FAIL ${String(res.fail).padStart(3)}`;
+    const tag = !res.ok ? 'FAIL' : (allSkipped ? 'SKIP' : 'PASS');
+    const skipPart = res.skip > 0 ? ` / SKIP ${String(res.skip).padStart(3)}` : '';
+    const counts = `PASS ${String(res.pass).padStart(4)} / FAIL ${String(res.fail).padStart(3)}${skipPart}`;
     const msStr = `${res.ms.toFixed(0).padStart(5)}ms`;
     console.log(`[${tag}] ${counts} (${msStr})  ${res.path}`);
     if (!res.ok && opts.verbose) {
@@ -3116,9 +3127,17 @@ async function main() {
 
   const totalSec = ((performance.now() - suiteStart) / 1000).toFixed(2);
   console.log('==============================================================================');
-  console.log(`Files:      ${filesPassed} passed, ${filesFailed} failed, ${tests.length} total (${totalSec}s)`);
-  console.log(`Sub-checks: PASS ${totalPassChecks} / FAIL ${totalFailChecks}`);
+  console.log(`Files:      ${filesPassed} passed, ${filesSkipped} all-skipped, ${filesFailed} failed, ${tests.length} total (${totalSec}s)`);
+  console.log(`Sub-checks: PASS ${totalPassChecks} / FAIL ${totalFailChecks} / SKIP ${totalSkipChecks}`);
   console.log('==============================================================================');
+
+  if (totalSkipChecks > 0) {
+    const skippedFilesList = results.filter((r) => r.skip > 0);
+    console.log(`\nSkipped sub-check summary (${totalSkipChecks} skipped across ${filesWithSkips} file(s)):`);
+    for (const r of skippedFilesList) {
+      console.log(`  - ${r.path} (PASS ${r.pass} / FAIL ${r.fail} / SKIP ${r.skip})`);
+    }
+  }
 
   if (filesFailed > 0 && !opts.verbose) {
     console.log('\nFailing test summary (re-run with --verbose for full details):');
@@ -3130,7 +3149,17 @@ async function main() {
     }
   }
 
-  process.exit(filesFailed === 0 ? 0 : 1);
+  if (filesFailed > 0) {
+    process.exit(1);
+  }
+  if (opts.failOnSkip && (totalSkipChecks > 0 || filesSkipped > 0)) {
+    console.error(`[cts] Failing due to --fail-on-skip (${totalSkipChecks} sub-check(s) skipped across ${filesWithSkips} file(s)).`);
+    process.exit(1);
+  }
+  if (totalSkipChecks > 0) {
+    console.warn(`[cts] WARNING: ${totalSkipChecks} sub-check(s) skipped across ${filesWithSkips} file(s); pass --fail-on-skip to fail on skips.`);
+  }
+  process.exit(0);
 }
 
 main().catch((err) => {

@@ -532,6 +532,9 @@ fn tf_max_color_attachments(ctx: WebGlContext&) -> u32 {
     return 1;
 }
 
+// Defense(pack_overflow_math): checks every stride, padding, and skip product
+// with tf_mul_u64/tf_add_u64 so crafted pixel-store state cannot wrap sizes.
+// Cost: wrapping u64 lets undersized readback buffers bypass bounds checks.
 fn tf_pack_bytes_2d(ctx: WebGlContext&, width: i32, height: i32, bpp: u64) -> u64, bool {
     if width == 0 || height == 0 {
         return 0, true;
@@ -556,6 +559,9 @@ fn tf_pack_bytes_2d(ctx: WebGlContext&, width: i32, height: i32, bpp: u64) -> u6
     return tf_add_u64(s1, s2);
 }
 
+// Defense(pbo_bounds_sub): validates pbo_offset <= pbo_len and req_bytes <=
+// pbo_len - pbo_offset against live buffer byte_len before issuing bridge calls.
+// Cost: adding offset + req_bytes directly overflows u64 and reads past PBO end.
 fn tf_check_unpack_pbo(ctx: WebGlContext&, pbo_offset: u64, req_bytes: u64) -> bool {
     let pidx, pok = lookup_buffer(ctx, ctx.bound_pixel_unpack_buffer);
     guard pok else {
@@ -580,6 +586,9 @@ fn tf_fbo_has_any_attachment(fbo: FboSlot&) -> bool {
         fbo.depth_stencil_rbo != WEBGL_HANDLE_NONE;
 }
 
+// Invariant(read_fbo_validation): rejects GL_NONE read buffer, empty FBOs,
+// out-of-range color attachment indices, and stale texture or RBO handles.
+// Cost: invalid read targets reach the C bridge with dangling attachment IDs.
 fn tf_check_read_fb(ctx: WebGlContext&) -> u32 {
     if ctx.bound_read_fbo == WEBGL_HANDLE_NONE {
         if ctx.read_buffer_mode == GL_NONE {

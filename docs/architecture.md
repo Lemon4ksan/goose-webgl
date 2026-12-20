@@ -132,3 +132,30 @@ belong to an embedding browser or application remain outside this package:
 - JavaScript or WebAssembly TypedArray bindings and event-loop scheduling
   (embedders call `webgl_tick_event_loop` between task turns when
   `defer_async_queries` is enabled).
+
+## Why no parallel slice was added
+
+`goose-webgl` already keeps zero mutable globals in Goose, stores all 11
+resource tables inside caller-owned `root struct WebGlContext`, validates errors
+before crossing into C11, and ships the live Khronos WebGL 1.0/2.0 CTS oracle
+(`tools/cts/run_khronos_cts.mjs`). A second parallel slice would duplicate that
+structure.
+
+## Known structural notes
+
+- **Cross-context SoftwareNull UBO table**: `g_sw_ubo_bindings` and
+  `g_sw_ubo_next_evict` in `shim/bridge_webgl2.c` are process-global rather than
+  per-`BridgeCtx`. Under slot pressure, one SoftwareNull context can evict
+  another context's UBO bindings.
+- **Unprotected C context table**: `g_ctxs` and `g_ctx_gen` in
+  `shim/angle_bridge.c` carry no mutex while `g_current_angle_handle` is
+  thread-local; callers must synchronize context creation and teardown.
+- **Skips and headless CI**: native ANGLE tests call `lit::skip(...)` when
+  `vendor/angle` DLLs are absent. In `tools/cts/run_khronos_cts.mjs`, skipped
+  sub-checks are summarized explicitly and `--fail-on-skip` opts into a non-zero
+  exit code.
+
+## Source logbook
+
+Generated invariant, defense, and quirk annotations live in
+[internals.md](internals.md) and are validated via `python tools/logbook.py --check`.

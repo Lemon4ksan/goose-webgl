@@ -87,6 +87,10 @@ typedef struct {
     uint32_t binding;
 } SwUboBindingEntry;
 
+// Quirk(sw_ubo_global_table): SoftwareNull UBO block bindings live in a shared
+// global array keyed by ctx_handle with round-robin eviction across contexts;
+// latent risk: one context can evict another context's UBO binding entries.
+// Cost: multi-context SoftwareNull tests lose UBO bindings under slot pressure.
 static SwUboBindingEntry g_sw_ubo_bindings[W2_SW_UBO_BIND_SLOTS];
 static uint32_t          g_sw_ubo_next_evict = 0u;
 
